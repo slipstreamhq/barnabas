@@ -21,13 +21,21 @@ cache, and transaction boundaries (`staged` + `pending` across `CommitTxn` /
    before `EndTxn(true)`; `AbortTxn` drops `staged` and `pending`, rewinding
    un-attempted sequences or bumping the producer epoch (KIP-360) if any batch
    was already put on the wire.
+5. **Initial empty `ProducerStateEntry` gate (`clientEstablished` /
+   `brokerHasState`)**: real Apache Kafka 3.9+ accepts any initial
+   `baseSequence` when `ProducerStateEntry` is empty (`~brokerHasState`). If a
+   client pipelines `w >= 2` batches onto an unestablished partition and batch 1
+   fails (`UNKNOWN_TOPIC_OR_PARTITION` / `NOT_LEADER_OR_FOLLOWER`), trailing
+   batch 2 arrives after the partition loads and is durably appended out of
+   order. Gating `w = 1` until `clientEstablished` (reset on epoch bump,
+   metadata refresh, or transient failure) guarantees
+   `clientEstablished => brokerHasState`.
 
 `barnabas-client`'s adversarial tests check hand-chosen scenarios; this checks
 every reachable interleaving within the bounds in `ProducerWindow.cfg`
 (`MaxBatches = 5, MaxInFlight = 3, DedupWindow = 3, SeqMod = 4, MaxFailures = 2`
-— 28,771 distinct states, including 2,184 post-wraparound states; Kafka-width
-`MaxBatches = 6, MaxInFlight = 5, DedupWindow = 5, SeqMod = 6, MaxFailures = 1`
-yields 59,331 distinct states).
+— verified with TLC 2.19: **77,541** states generated, **31,293** distinct
+states, depth **28**, 0 errors across 5 safety invariants and liveness).
 
 ## Running it
 
@@ -52,12 +60,15 @@ podman run --rm -v "$PWD":/spec:z -w /tmp docker.io/apache/kafka:3.9.0 \
   dropped staged/pending batches on commit; no aborted batches leaking into
   later committed transactions).
 - `TxnOutcomeDisjoint`: no transaction is both committed and aborted.
+- `EstablishedImpliesBrokerHasState`: the client never pipelines (`w > 1`)
+  unless the broker already holds a non-empty `ProducerStateEntry` for the
+  current epoch (`clientEstablished => brokerHasState`).
 - `AllEventuallyTerminated` (liveness under `WF_vars(Progress)`): every batch
   is processed and the producer reaches a quiescent `Ready` state.
 
 ## Confirming it can fail
 
-A specification that cannot fail proves nothing. Five mutations (documented at
+A specification that cannot fail proves nothing. Six mutations (documented at
 the bottom of `ProducerWindow.tla`) each yield immediate counterexamples:
 
 1. **`MaxInFlight = 4` > `DedupWindow = 3`** → violates `NeverFalselyFenced`
@@ -72,6 +83,10 @@ the bottom of `ProducerWindow.tla`) each yield immediate counterexamples:
    committed transaction).
 5. **`AbortTxn` after `TransportDrop` without bumping epoch** → violates
    `NeverFalselyFenced` on the next transaction.
+6. **Pipeline onto an unestablished partition (drop `IF clientEstablished` gate
+   in `SendWindow`)** → fails at State 8: `k = 0` lets `ProcessTrailing` append
+   batch 2 onto an empty `ProducerStateEntry` (`~brokerHasState`), violating
+   `NeverFalselyFenced` and `LogStrictlyIncreasingNoDuplicates`.
 
 ## Scope
 
