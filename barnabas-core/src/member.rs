@@ -440,7 +440,9 @@ impl GroupMember {
     fn fence_and_clear(&mut self) {
         self.member_id.clear();
         self.generation = NO_GENERATION;
-        self.lost = std::mem::take(&mut self.assignment);
+        self.lost.extend(std::mem::take(&mut self.assignment));
+        self.lost.sort();
+        self.lost.dedup();
         self.pending_members.clear();
         self.leader = false;
         self.state = MemberState::Unjoined;
@@ -461,14 +463,16 @@ impl GroupMember {
         // **Cooperative members keep reading while the group rebalances.** The
         // assignment that comes back says what they lost; giving everything up
         // here would reintroduce exactly the pause KIP-429 removes.
+        // Note: never clobber undelivered `self.lost` from an earlier fencing
+        // or commit error before the caller has drained it with `take_lost()`.
         if self.protocol == RebalanceProtocol::Eager {
             // Eager gives up everything, so everything is what was lost. Saying
             // so here means a caller can act on one list whichever protocol is
             // in use, instead of inferring "all of them" from the absence of
             // one.
-            self.lost = std::mem::take(&mut self.assignment);
-        } else {
-            self.lost.clear();
+            self.lost.extend(std::mem::take(&mut self.assignment));
+            self.lost.sort();
+            self.lost.dedup();
         }
         self.pending_members.clear();
         // **The generation is not cleared.** A member belongs to the generation
@@ -885,6 +889,25 @@ mod tests {
             assert_ne!(m.state(), MemberState::Stable, "error {error}");
             assert!(m.assignment().is_empty(), "error {error} kept partitions");
             assert!(!m.can_commit(), "error {error} still allowed a commit");
+        }
+    }
+
+    /// Regression test (audit #28 #3): undelivered `lost` partitions from
+    /// `on_commit_error` must NOT be clobbered by a subsequent error path in
+    /// `on_join` (calling `revoke_and_rejoin` or `fence_and_clear`).
+    #[test]
+    fn undelivered_lost_partitions_survive_subsequent_join_errors() {
+        for mut m in [member(), cooperative()] {
+            m.on_join(codes::NONE, 1, "m-1", "m-2", vec![]);
+            m.on_sync(codes::NONE, vec![tp(0), tp(1)]);
+            m.on_commit_error(codes::UNKNOWN_MEMBER_ID);
+            assert_eq!(m.lost(), &[tp(0), tp(1)]);
+
+            // Subsequent join errors before `take_lost()` must preserve `lost`.
+            m.on_join(codes::REBALANCE_IN_PROGRESS, -1, "", "", vec![]);
+            assert_eq!(m.lost(), &[tp(0), tp(1)]);
+            m.on_join(codes::UNKNOWN_MEMBER_ID, -1, "", "", vec![]);
+            assert_eq!(m.take_lost(), vec![tp(0), tp(1)]);
         }
     }
 }

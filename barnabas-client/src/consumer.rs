@@ -293,11 +293,22 @@ pub struct Consumer<
 /// One broker's address, the partitions it was asked about, and the request.
 type Planned = (String, Vec<(String, i32)>, FetchRequest);
 
+/// One broker's in-flight fetch within [`Outstanding`].
+struct OutstandingBroker {
+    addr: String,
+    partitions: Vec<(String, i32)>,
+    sent_epoch: i32,
+}
+
 /// A fetch that has been sent and not yet collected.
 struct Outstanding {
-    /// The partitions each broker was asked about, in request order.
-    groups: Vec<(String, Vec<(String, i32)>)>,
+    groups: Vec<OutstandingBroker>,
     generation: u64,
+    /// `true` only once every broker in `issue_fetch` has been sent to; if a
+    /// future is cancelled mid-`issue_fetch`, `complete` remains `false` so
+    /// the next `poll` discards the partial fetch and re-issues across all
+    /// brokers.
+    complete: bool,
 }
 
 impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::group::Assignor>
@@ -455,6 +466,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         reset: i64,
     ) -> Result<()> {
         self.discard_outstanding().await;
+        self.sessions.clear();
         self.positions.clear();
         self.paused.clear();
         self.reset = reset;
@@ -552,6 +564,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
     /// either way: the coordinator drops it at the session timeout regardless.
     pub async fn unsubscribe(&mut self) -> Result<()> {
         self.discard_outstanding().await;
+        self.sessions.clear();
         self.positions.clear();
         self.generation += 1;
         let Some(mut group) = self.group.take() else {
@@ -1363,27 +1376,33 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
             .collect();
 
         // Record each broker into `self.outstanding` immediately after its send
-        // succeeds so future cancellation or a mid-loop send error never leaves
-        // an in-flight fetch untracked on a pooled connection.
+        // succeeds (with `complete: false` until the loop finishes) so future
+        // cancellation or a mid-loop send error never leaves an untracked
+        // in-flight fetch AND forces the next `poll` to discard any partial
+        // group before re-issuing across all brokers.
         for (addr, partitions, req) in planned {
+            let sent_epoch = req.session_epoch;
             match self.cluster.send_at(ApiKey::Fetch, 12, &addr, &req).await {
                 Ok(()) => {
                     let out = self.outstanding.get_or_insert_with(|| Outstanding {
                         groups: Vec::new(),
                         generation: self.generation,
+                        complete: false,
                     });
-                    out.groups.push((addr, partitions));
+                    out.groups.push(OutstandingBroker {
+                        addr,
+                        partitions,
+                        sent_epoch,
+                    });
                 }
                 Err(e) => {
                     self.sessions.entry(addr).or_default().reset();
-                    // Force the next `poll` to discard any partial outstanding
-                    // group and re-issue a complete fetch across all brokers.
-                    if self.outstanding.is_some() {
-                        self.generation += 1;
-                    }
                     return Err(e);
                 }
             }
+        }
+        if let Some(out) = self.outstanding.as_mut() {
+            out.complete = true;
         }
         Ok(())
     }
@@ -1411,7 +1430,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         let addrs: Vec<String> = outstanding
             .groups
             .iter()
-            .map(|(addr, _)| addr.clone())
+            .map(|group| group.addr.clone())
             .collect();
         self.cluster
             .discard_many::<FetchResponse>(ApiKey::Fetch, &addrs)
@@ -1593,7 +1612,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         if self
             .outstanding
             .as_ref()
-            .is_some_and(|o| o.generation != self.generation)
+            .is_some_and(|o| o.generation != self.generation || !o.complete)
         {
             self.discard_outstanding().await;
         }
@@ -1602,7 +1621,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         }
 
         let groups = self.outstanding.take().expect("just issued").groups;
-        let addrs: Vec<String> = groups.iter().map(|(addr, _)| addr.clone()).collect();
+        let addrs: Vec<String> = groups.iter().map(|group| group.addr.clone()).collect();
         let responses = self
             .cluster
             .recv_many::<FetchResponse>(ApiKey::Fetch, &addrs)
@@ -1615,7 +1634,15 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         let mut next_positions: Vec<((String, i32), i64)> = Vec::new();
 
         let decode_result: Result<()> = (|| {
-            for ((addr, partitions), response) in groups.into_iter().zip(responses) {
+            for (
+                OutstandingBroker {
+                    addr,
+                    partitions,
+                    sent_epoch,
+                },
+                response,
+            ) in groups.into_iter().zip(responses)
+            {
                 let resp = response?;
                 if matches!(
                     resp.error_code,
@@ -1632,7 +1659,10 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
                         session.reset();
                     } else {
                         session.id = resp.session_id;
-                        session.epoch = session.epoch.wrapping_add(1).max(1);
+                        // Advance from the epoch actually sent on the wire so
+                        // a full-fetch fallback (`sent_epoch == 0`) advances to
+                        // `1` rather than `old_epoch + 1`.
+                        session.epoch = sent_epoch.wrapping_add(1).max(1);
                         session.known.clear();
                         for (topic, partition) in &partitions {
                             if let Some(offset) = self.positions.get(&(topic.clone(), *partition)) {
