@@ -538,6 +538,13 @@ mod tests {
                 .expect("zero read"),
             0
         );
+        assert_eq!(
+            TokioTls::read_into(&mut client, &mut buf, usize::MAX)
+                .await
+                .expect_err("length overflow must error")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert_eq!(&buf[..], b"PRE:");
 
         while buf.len() < 4 + 10 {

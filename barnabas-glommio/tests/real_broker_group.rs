@@ -106,49 +106,90 @@ async fn a_single_member_is_assigned_every_partition() {
 #[glommio::test]
 #[ignore = "needs a Kafka broker on localhost:9092"]
 async fn two_members_split_the_partitions_without_overlap() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    type MemberAssignment = Rc<RefCell<Option<(i32, Vec<barnabas_core::group::TopicPartition>)>>>;
+
     let topic = unique("group2");
     let group = unique("g2");
     let mut prod = TestProducer::connect(&broker(), &topic).await;
     prod.create_topic_with_partitions(4).await;
 
-    let mut cluster_a =
-        barnabas_glommio::Cluster::connect(barnabas_glommio::Glommio, &bootstrap(), "member-a")
-            .await
-            .expect("cluster a");
-    let mut cluster_b =
-        barnabas_glommio::Cluster::connect(barnabas_glommio::Glommio, &bootstrap(), "member-b")
-            .await
-            .expect("cluster b");
+    async fn run_member(
+        client_id: &'static str,
+        group: String,
+        topic: String,
+        assignment: MemberAssignment,
+        stop: Rc<Cell<bool>>,
+    ) {
+        let mut cluster =
+            barnabas_glommio::Cluster::connect(barnabas_glommio::Glommio, &bootstrap(), client_id)
+                .await
+                .expect("cluster");
+        let mut proto = ClassicProtocol::new(group, vec![topic], Box::new(RangeAssignor));
+        proto.set_rebalance_timeout(10_000);
+        proto.set_session_timeout(10_000);
 
-    let mut a = ClassicProtocol::new(group.clone(), vec![topic.clone()], Box::new(RangeAssignor));
-    let mut b = ClassicProtocol::new(group.clone(), vec![topic.clone()], Box::new(RangeAssignor));
-    for p in [&mut a, &mut b] {
-        p.set_rebalance_timeout(10_000);
-        p.set_session_timeout(10_000);
+        while !stop.get() {
+            match proto.advance(&mut cluster).await.expect("advance") {
+                Membership::Assigned(p) => {
+                    let generation = proto.member().generation();
+                    *assignment.borrow_mut() = Some((generation, p));
+                }
+                Membership::Revoked(_) | Membership::InProgress => {
+                    *assignment.borrow_mut() = None;
+                }
+            }
+            if !stop.get() {
+                glommio::timer::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        proto.leave(&mut cluster).await.expect("leave");
     }
 
-    // **Concurrently, not in turn.** `JoinGroup` is a long poll: the
-    // coordinator holds member A's request until the whole group has
-    // joined, so driving A to completion before starting B deadlocks until
-    // the rebalance timeout. Both have to be in flight together — which is
-    // the shape a real deployment has anyway, one member per process.
-    let mut assigned_a = Vec::new();
-    let mut assigned_b = Vec::new();
-    for _ in 0..60 {
-        let (ra, rb) =
-            futures_lite::future::zip(a.advance(&mut cluster_a), b.advance(&mut cluster_b)).await;
-        if let Membership::Assigned(p) = ra.expect("a") {
-            assigned_a = p;
-        }
-        if let Membership::Assigned(p) = rb.expect("b") {
-            assigned_b = p;
-        }
-        if !assigned_a.is_empty() && !assigned_b.is_empty() {
-            break;
+    let stop = Rc::new(Cell::new(false));
+    let state_a: MemberAssignment = Rc::new(RefCell::new(None));
+    let state_b: MemberAssignment = Rc::new(RefCell::new(None));
+
+    // **Independently, not in lockstep.** Each member runs its own task so
+    // `JoinGroup` long-polls never deadlock and a member that stabilizes alone
+    // on gen 1 keeps heartbeating and rebalances once the second member joins.
+    let task_a = glommio::spawn_local(run_member(
+        "member-a",
+        group.clone(),
+        topic.clone(),
+        Rc::clone(&state_a),
+        Rc::clone(&stop),
+    ))
+    .detach();
+    let task_b = glommio::spawn_local(run_member(
+        "member-b",
+        group,
+        topic,
+        Rc::clone(&state_b),
+        Rc::clone(&stop),
+    ))
+    .detach();
+
+    let mut settled = None;
+    for _ in 0..200 {
+        let a = state_a.borrow().clone();
+        let b = state_b.borrow().clone();
+        if let (Some((gen_a, pa)), Some((gen_b, pb))) = (a, b) {
+            if gen_a >= 0 && gen_a == gen_b && !pa.is_empty() && !pb.is_empty() {
+                settled = Some((pa, pb));
+                break;
+            }
         }
         glommio::timer::sleep(Duration::from_millis(50)).await;
     }
 
+    stop.set(true);
+    let _ = futures_lite::future::zip(task_a, task_b).await;
+
+    let (assigned_a, assigned_b) =
+        settled.expect("two members never stabilized on a shared generation");
     assert!(!assigned_a.is_empty(), "member a was assigned nothing");
     assert!(!assigned_b.is_empty(), "member b was assigned nothing");
 
@@ -158,9 +199,6 @@ async fn two_members_split_the_partitions_without_overlap() {
     all.dedup();
     assert_eq!(all.len(), total, "a partition was assigned to both members");
     assert_eq!(all.len(), 4, "every partition must be assigned to someone");
-
-    a.leave(&mut cluster_a).await.expect("leave a");
-    b.leave(&mut cluster_b).await.expect("leave b");
 }
 
 /// **The whole point, end to end**: subscribe, read, commit, and have a fresh
