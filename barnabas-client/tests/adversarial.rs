@@ -2580,3 +2580,124 @@ fn group_leader_assign_and_sync_retries_transient_metadata_error_3() {
     assert_eq!(j.count(ApiKey::SyncGroup), 1);
     assert!(j.sleeps >= 2, "expected backoff sleeps, got {}", j.sleeps);
 }
+
+/// Regression test (#70/#71): when a follower group coordinator lags KRaft
+/// metadata propagation for a freshly created topic and returns
+/// `UNKNOWN_TOPIC_OR_PARTITION` (3) to `OffsetCommit` twice, `commit()` must
+/// retry with backoff and succeed without invalidating membership.
+#[test]
+fn offset_commit_retries_unknown_topic_under_kraft_lag() {
+    start(vec![Fault {
+        api: ApiKey::OffsetCommit,
+        code: 3, // UNKNOWN_TOPIC_OR_PARTITION
+        times: 2,
+        after: 0,
+    }]);
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-commit",
+            barnabas_core::IsolationLevel::ReadCommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+
+        sim::push_join(0, 1, "m-1", "other");
+        sim::push_sync(0, vec![0]);
+        consumer
+            .subscribe(
+                "g-commit",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::RangeAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe");
+        assert!(consumer.heartbeat().await.expect("initial join"));
+        consumer.seek_to("t", 0, 12);
+
+        consumer
+            .commit()
+            .await
+            .expect("OffsetCommit code 3 must retry and succeed");
+        assert!(
+            consumer.group_metadata().is_some(),
+            "transient metadata lag must not invalidate group membership"
+        );
+    });
+
+    let j = journal();
+    assert_eq!(j.count(ApiKey::OffsetCommit), 3);
+    assert!(j.sleeps >= 2, "expected backoff sleeps, got {}", j.sleeps);
+}
+
+/// Regression test (#70/#71): `OffsetFetch` retries transient coordinator load
+/// (`COORDINATOR_LOAD_IN_PROGRESS` 14), and `OffsetCommit` clears and
+/// re-discovers the group coordinator on `NOT_COORDINATOR` (16).
+#[test]
+fn offset_fetch_and_commit_retry_coordinator_warmup_and_rediscover() {
+    start(vec![
+        Fault {
+            api: ApiKey::OffsetFetch,
+            code: 14, // COORDINATOR_LOAD_IN_PROGRESS
+            times: 2,
+            after: 0,
+        },
+        Fault {
+            api: ApiKey::OffsetCommit,
+            code: 16, // NOT_COORDINATOR
+            times: 1,
+            after: 0,
+        },
+    ]);
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-coord",
+            barnabas_core::IsolationLevel::ReadCommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+
+        sim::set_committed_offset(0, 7);
+        sim::push_join(0, 1, "m-1", "other");
+        sim::push_sync(0, vec![0]);
+        consumer
+            .subscribe(
+                "g-coord",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::RangeAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe");
+        assert!(consumer
+            .heartbeat()
+            .await
+            .expect("OffsetFetch code 14 must retry and settle"));
+        assert_eq!(consumer.position_of("t", 0), Some(7));
+
+        consumer.seek_to("t", 0, 19);
+        consumer
+            .commit()
+            .await
+            .expect("OffsetCommit NOT_COORDINATOR must re-discover and succeed");
+        assert!(consumer.group_metadata().is_some());
+    });
+
+    let j = journal();
+    assert_eq!(j.count(ApiKey::OffsetFetch), 3);
+    assert_eq!(j.count(ApiKey::OffsetCommit), 2);
+    assert!(
+        j.count(ApiKey::FindCoordinator) >= 2,
+        "NOT_COORDINATOR on OffsetCommit must re-discover coordinator (got {})",
+        j.count(ApiKey::FindCoordinator)
+    );
+    assert!(j.sleeps >= 3, "expected backoff sleeps, got {}", j.sleeps);
+}

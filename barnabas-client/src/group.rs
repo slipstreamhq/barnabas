@@ -450,6 +450,15 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         Ok(self.member.on_heartbeat(resp.error_code))
     }
 
+    /// Exponential, capped: 5 ms, 10, 20, … 250, 250, …
+    async fn retry_backoff<T: Transport>(attempt: usize) {
+        let shift = u32::try_from(attempt).unwrap_or(u32::MAX).min(16);
+        let delay = METADATA_BACKOFF
+            .saturating_mul(1u32 << shift)
+            .min(METADATA_BACKOFF_MAX);
+        T::sleep(delay).await;
+    }
+
     /// Resolve `topic`'s partition count over the coordinator connection pool,
     /// backing off briefly when a follower broker lags KRaft metadata
     /// propagation for a freshly created topic.
@@ -467,11 +476,7 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
                         barnabas_core::Disposition::RefreshMetadata | barnabas_core::Disposition::Retry,
                     ..
                 }) if attempt + 1 < METADATA_RETRIES => {
-                    let shift = u32::try_from(attempt).unwrap_or(u32::MAX).min(16);
-                    let delay = METADATA_BACKOFF
-                        .saturating_mul(1u32 << shift)
-                        .min(METADATA_BACKOFF_MAX);
-                    T::sleep(delay).await;
+                    Self::retry_backoff::<T>(attempt).await;
                 }
                 Ok(_) => break,
                 Err(e) => return Err(e),
@@ -678,7 +683,6 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
                 disposition: barnabas_core::Disposition::Retry,
             });
         }
-        let addr = self.coordinator_addr(cluster).await?;
 
         let mut by_topic: BTreeMap<String, Vec<OffsetCommitRequestPartition>> = BTreeMap::new();
         for (tp, offset) in offsets {
@@ -706,31 +710,68 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
             })
             .collect();
 
-        let resp: OffsetCommitResponse = cluster
-            .call_coordinator(&addr, ApiKey::OffsetCommit, 8, &req, COORDINATOR_TIMEOUT)
-            .await?;
-        let returned_partitions: usize = resp.topics.iter().map(|t| t.partitions.len()).sum();
-        if returned_partitions == 0 {
-            return Err(Error::Missing("OffsetCommit partition result"));
-        }
-        for topic in &resp.topics {
-            for partition in &topic.partitions {
-                let code = partition.error_code;
-                if code != codes::NONE {
-                    if matches!(
-                        code,
-                        codes::NOT_COORDINATOR
-                            | codes::COORDINATOR_NOT_AVAILABLE
-                            | codes::COORDINATOR_LOAD_IN_PROGRESS
-                    ) {
-                        self.coordinator = None;
+        for attempt in 0..METADATA_RETRIES {
+            let addr = self.coordinator_addr(cluster).await?;
+            let resp: OffsetCommitResponse = cluster
+                .call_coordinator(&addr, ApiKey::OffsetCommit, 8, &req, COORDINATOR_TIMEOUT)
+                .await?;
+            let returned_partitions: usize = resp.topics.iter().map(|t| t.partitions.len()).sum();
+            if returned_partitions == 0 {
+                return Err(Error::Missing("OffsetCommit partition result"));
+            }
+
+            // Scan every partition before deciding: never mask a rebalance or
+            // fencing error (`ILLEGAL_GENERATION`, `UNKNOWN_MEMBER_ID`,
+            // `REBALANCE_IN_PROGRESS`, `FENCED_INSTANCE_ID`) behind a transient
+            // metadata-lag error on a sibling partition.
+            let mut fatal_code: Option<i16> = None;
+            let mut retry_code: Option<i16> = None;
+            let mut reset_coordinator = false;
+            for topic in &resp.topics {
+                for partition in &topic.partitions {
+                    let code = partition.error_code;
+                    if code == codes::NONE {
+                        continue;
                     }
-                    self.member.on_commit_error(code);
-                    crate::check("OffsetCommit", code)?;
+                    let ec = barnabas_core::ErrorCode(code);
+                    match ec.disposition() {
+                        barnabas_core::Disposition::FindCoordinator => {
+                            reset_coordinator = true;
+                            retry_code = Some(code);
+                        }
+                        barnabas_core::Disposition::RefreshMetadata
+                        | barnabas_core::Disposition::Retry => {
+                            if code == codes::COORDINATOR_NOT_AVAILABLE {
+                                reset_coordinator = true;
+                            }
+                            retry_code.get_or_insert(code);
+                        }
+                        barnabas_core::Disposition::Fatal | barnabas_core::Disposition::Ok => {
+                            fatal_code.get_or_insert(code);
+                        }
+                    }
                 }
             }
+            if let Some(code) = fatal_code {
+                self.member.on_commit_error(code);
+                return crate::check("OffsetCommit", code);
+            }
+            let Some(code) = retry_code else {
+                return Ok(());
+            };
+            if reset_coordinator
+                || (code == codes::COORDINATOR_LOAD_IN_PROGRESS && attempt + 1 == METADATA_RETRIES)
+            {
+                self.coordinator = None;
+            }
+            if attempt + 1 < METADATA_RETRIES {
+                Self::retry_backoff::<T>(attempt).await;
+                continue;
+            }
+            self.member.on_commit_error(code);
+            return crate::check("OffsetCommit", code);
         }
-        Ok(())
+        unreachable!("the loop returns on its last attempt")
     }
 
     async fn fetch_offsets<T: Transport>(
@@ -741,7 +782,6 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         if partitions.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let addr = self.coordinator_addr(cluster).await?;
 
         let mut by_topic: BTreeMap<String, Vec<i32>> = BTreeMap::new();
         for tp in partitions {
@@ -765,27 +805,105 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
                 .collect(),
         );
 
-        let resp: OffsetFetchResponse = cluster
-            .call_coordinator(&addr, ApiKey::OffsetFetch, 6, &req, COORDINATOR_TIMEOUT)
-            .await?;
-        crate::check("OffsetFetch", resp.error_code)?;
+        for attempt in 0..METADATA_RETRIES {
+            let addr = self.coordinator_addr(cluster).await?;
+            let resp: OffsetFetchResponse = cluster
+                .call_coordinator(&addr, ApiKey::OffsetFetch, 6, &req, COORDINATOR_TIMEOUT)
+                .await?;
 
-        let mut out = BTreeMap::new();
-        for topic in &resp.topics {
-            for partition in &topic.partitions {
-                crate::check("OffsetFetch partition", partition.error_code)?;
-                // -1 is "never committed", which is not an offset. Left out so
-                // the caller falls back to its reset policy rather than
-                // replaying from zero.
-                if partition.committed_offset >= 0 {
-                    out.insert(
-                        TopicPartition::new(topic.name.0.to_string(), partition.partition_index),
-                        partition.committed_offset,
-                    );
+            if resp.error_code != codes::NONE {
+                let ec = barnabas_core::ErrorCode(resp.error_code);
+                match ec.disposition() {
+                    barnabas_core::Disposition::FindCoordinator => {
+                        self.coordinator = None;
+                        if attempt + 1 < METADATA_RETRIES {
+                            Self::retry_backoff::<T>(attempt).await;
+                            continue;
+                        }
+                    }
+                    barnabas_core::Disposition::RefreshMetadata
+                    | barnabas_core::Disposition::Retry => {
+                        if resp.error_code == codes::COORDINATOR_NOT_AVAILABLE
+                            || (resp.error_code == codes::COORDINATOR_LOAD_IN_PROGRESS
+                                && attempt + 1 == METADATA_RETRIES)
+                        {
+                            self.coordinator = None;
+                        }
+                        if attempt + 1 < METADATA_RETRIES {
+                            Self::retry_backoff::<T>(attempt).await;
+                            continue;
+                        }
+                    }
+                    barnabas_core::Disposition::Fatal | barnabas_core::Disposition::Ok => {}
+                }
+                return crate::check("OffsetFetch", resp.error_code).map(|()| BTreeMap::new());
+            }
+
+            let mut fatal_code: Option<i16> = None;
+            let mut retry_code: Option<i16> = None;
+            let mut reset_coordinator = false;
+            for topic in &resp.topics {
+                for partition in &topic.partitions {
+                    let code = partition.error_code;
+                    if code == codes::NONE {
+                        continue;
+                    }
+                    let ec = barnabas_core::ErrorCode(code);
+                    match ec.disposition() {
+                        barnabas_core::Disposition::FindCoordinator => {
+                            reset_coordinator = true;
+                            retry_code = Some(code);
+                        }
+                        barnabas_core::Disposition::RefreshMetadata
+                        | barnabas_core::Disposition::Retry => {
+                            if code == codes::COORDINATOR_NOT_AVAILABLE {
+                                reset_coordinator = true;
+                            }
+                            retry_code.get_or_insert(code);
+                        }
+                        barnabas_core::Disposition::Fatal | barnabas_core::Disposition::Ok => {
+                            fatal_code.get_or_insert(code);
+                        }
+                    }
                 }
             }
+            if let Some(code) = fatal_code {
+                return crate::check("OffsetFetch partition", code).map(|()| BTreeMap::new());
+            }
+            if let Some(code) = retry_code {
+                if reset_coordinator
+                    || (code == codes::COORDINATOR_LOAD_IN_PROGRESS
+                        && attempt + 1 == METADATA_RETRIES)
+                {
+                    self.coordinator = None;
+                }
+                if attempt + 1 < METADATA_RETRIES {
+                    Self::retry_backoff::<T>(attempt).await;
+                    continue;
+                }
+                return crate::check("OffsetFetch partition", code).map(|()| BTreeMap::new());
+            }
+
+            let mut out = BTreeMap::new();
+            for topic in &resp.topics {
+                for partition in &topic.partitions {
+                    // -1 is "never committed", which is not an offset. Left out
+                    // so the caller falls back to its reset policy rather than
+                    // replaying from zero.
+                    if partition.committed_offset >= 0 {
+                        out.insert(
+                            TopicPartition::new(
+                                topic.name.0.to_string(),
+                                partition.partition_index,
+                            ),
+                            partition.committed_offset,
+                        );
+                    }
+                }
+            }
+            return Ok(out);
         }
-        Ok(out)
+        unreachable!("the loop returns on its last attempt")
     }
 }
 
