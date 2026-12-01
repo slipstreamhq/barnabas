@@ -681,13 +681,38 @@ impl<T: Transport> Cluster<T> {
         op: ApiKey,
         addrs: &[String],
     ) -> Vec<Result<Resp>> {
+        if addrs.is_empty() {
+            return Vec::new();
+        }
         let timeout = self.request_timeout;
+
+        // 1-broker fast path: skip `taken`/`reads`/`outcomes` allocations and
+        // `join_all` dispatch while preserving identical cancel-safe checkout.
+        if addrs.len() == 1 {
+            let Some((key, mut broker)) = self.conns.remove_entry(addrs[0].as_str()) else {
+                return vec![Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "connection dropped before its response was read",
+                )))];
+            };
+            let outcome = with_timeout::<T, _>(timeout, broker.recv()).await;
+            let res = match outcome {
+                Some(Ok(resp)) => {
+                    self.conns.insert(key, broker);
+                    Ok(resp)
+                }
+                Some(Err(e)) => Err(e),
+                None => Err(Error::Timeout { op, addr: key }),
+            };
+            return vec![res];
+        }
+
         let mut taken = Vec::with_capacity(addrs.len());
         let mut outcomes: Vec<Option<Result<Resp>>> = (0..addrs.len()).map(|_| None).collect();
 
         for (index, addr) in addrs.iter().enumerate() {
-            match self.conns.remove(addr) {
-                Some(broker) => taken.push((index, addr.clone(), broker)),
+            match self.conns.remove_entry(addr.as_str()) {
+                Some((key, broker)) => taken.push((index, key, broker)),
                 // Dropped between send and receive — nothing outstanding to
                 // read, so say so rather than block forever.
                 None => {
