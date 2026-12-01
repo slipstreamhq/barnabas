@@ -20,8 +20,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use barnabas_core::producer::{ProducerIdentity, ProducerState, SequenceRange};
+use barnabas_core::records::{BatchEncoder, BatchMeta, RecordInput};
 use barnabas_core::{Disposition, ErrorCode, Partitioner};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use kafka_protocol::messages::{
     add_offsets_to_txn_request::AddOffsetsToTxnRequest,
     add_partitions_to_txn_request::AddPartitionsToTxnTopic,
@@ -33,9 +34,7 @@ use kafka_protocol::messages::{
     TransactionalId, TxnOffsetCommitRequest, TxnOffsetCommitResponse,
 };
 use kafka_protocol::protocol::StrBytes;
-use kafka_protocol::records::{
-    Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
-};
+use kafka_protocol::records::Compression;
 
 use crate::cluster::{find_coordinator_request, parse_find_coordinator_response, Cluster};
 use crate::{Error, Result, Transport};
@@ -179,6 +178,8 @@ pub struct Producer<T: Transport> {
     /// `send_at`), the next producer RPC evicts any pooled socket with
     /// `in_flight > 0` before proceeding.
     in_window: bool,
+    /// Reusable lean magic-2 `RecordBatch` encoder.
+    encoder: BatchEncoder,
 }
 
 impl<T: Transport> Producer<T> {
@@ -248,6 +249,7 @@ impl<T: Transport> Producer<T> {
             offsets: BTreeMap::new(),
             needs_epoch_bump: false,
             in_window: false,
+            encoder: BatchEncoder::new(),
         };
         me.init_producer_id().await?;
         Ok(me)
@@ -296,6 +298,7 @@ impl<T: Transport> Producer<T> {
             offsets: BTreeMap::new(),
             needs_epoch_bump: false,
             in_window: false,
+            encoder: BatchEncoder::new(),
         };
         me.init_producer_id().await?;
         Ok(me)
@@ -1228,12 +1231,31 @@ impl<T: Transport> Producer<T> {
         partition: i32,
         records: &[ProducerRecord],
     ) -> Result<QueuedBatch> {
-        let count = i32::try_from(records.len()).map_err(|_| Error::Missing("batch size"))?;
+        self.encode_for_iter(topic, partition, records.len(), records.iter())
+    }
+
+    fn encode_for_iter<'a, I>(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        len: usize,
+        records: I,
+    ) -> Result<QueuedBatch>
+    where
+        I: Iterator<Item = &'a ProducerRecord> + Clone,
+    {
+        let count = i32::try_from(len).map_err(|_| Error::Missing("batch size"))?;
         let range = self
             .state
             .allocate(topic, partition, count)
             .map_err(Error::Producer)?;
-        let bytes = self.encode_batch(records, range)?;
+        let bytes = match self.encode_batch_iter(records, range) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.state.rewind_unsent(topic, partition, range.base);
+                return Err(e);
+            }
+        };
         Ok(QueuedBatch {
             bytes,
             range,
@@ -1607,7 +1629,7 @@ impl<T: Transport> Producer<T> {
         }
         let count = self.partition_count_waiting(topic).await?;
 
-        let mut by_partition: BTreeMap<i32, Vec<ProducerRecord>> = BTreeMap::new();
+        let mut by_partition: BTreeMap<i32, Vec<&ProducerRecord>> = BTreeMap::new();
         for record in records {
             let partition = self
                 .partitioner
@@ -1616,17 +1638,18 @@ impl<T: Transport> Producer<T> {
                     topic: topic.to_owned(),
                     partition: -1,
                 })?;
-            by_partition
-                .entry(partition)
-                .or_default()
-                .push(record.clone());
+            by_partition.entry(partition).or_default().push(record);
         }
 
         let partitions: Vec<i32> = by_partition.keys().copied().collect();
         self.enroll_all(topic, &partitions).await?;
 
-        for (partition, records) in by_partition {
-            self.enqueue(topic, partition, &records).await?;
+        for (partition, recs) in by_partition {
+            let batch = self.encode_for_iter(topic, partition, recs.len(), recs.into_iter())?;
+            self.pending
+                .entry((topic.to_owned(), partition))
+                .or_default()
+                .push_back(batch);
         }
         let written = self.flush().await?;
         Ok(written
@@ -1679,53 +1702,38 @@ impl<T: Transport> Producer<T> {
             })
     }
 
-    fn encode_batch(&self, records: &[ProducerRecord], range: SequenceRange) -> Result<Bytes> {
+    fn encode_batch_iter<'a, I>(&mut self, records: I, range: SequenceRange) -> Result<Bytes>
+    where
+        I: Iterator<Item = &'a ProducerRecord> + Clone,
+    {
         let identity = self.state.identity().ok_or(Error::Missing("producer id"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-        let transactional = self.transactional_id.is_some();
-
-        let encoded: Vec<Record> = records
-            .iter()
-            .enumerate()
-            .map(|(i, r)| Record {
-                transactional,
-                control: false,
-                partition_leader_epoch: 0,
-                producer_id: identity.id,
-                producer_epoch: identity.epoch,
-                timestamp_type: TimestampType::Creation,
-                // Offsets within a batch are relative; the broker assigns the
-                // real ones and reports the base.
-                offset: i as i64,
-                sequence: barnabas_core::producer::next_seq(
-                    range.base,
-                    i32::try_from(i).unwrap_or(i32::MAX),
-                ),
-                timestamp: r.timestamp.unwrap_or(now),
-                key: r.key.clone(),
-                value: r.value.clone(),
-                headers: Default::default(),
-            })
-            .collect();
-
-        let mut buf = BytesMut::new();
-        RecordBatchEncoder::encode(
-            &mut buf,
-            encoded.iter(),
-            &RecordEncodeOptions {
-                version: 2,
-                compression: self.compression,
-            },
-        )
-        .map_err(|e| {
-            Error::Core(barnabas_core::Error::Codec(format!(
-                "encode record batch: {e}"
-            )))
-        })?;
-        Ok(buf.freeze())
+        let needs_now = records.clone().any(|r| r.timestamp.is_none());
+        let now = if needs_now {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let meta = BatchMeta {
+            producer_id: identity.id,
+            producer_epoch: identity.epoch,
+            base_sequence: range.base,
+            transactional: self.transactional_id.is_some(),
+            compression: self.compression,
+        };
+        self.encoder
+            .encode_iter(
+                records.map(|r| RecordInput {
+                    key: r.key.as_deref(),
+                    value: r.value.as_deref(),
+                    timestamp: r.timestamp.unwrap_or(now),
+                    headers: &[],
+                }),
+                meta,
+            )
+            .map_err(Error::Core)
     }
 
     /// One request carrying every partition this broker leads, taking each
