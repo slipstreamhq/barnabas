@@ -2,12 +2,26 @@
 //!
 //! One number is a slogan. This walks the axes that actually change a Kafka
 //! client's behaviour — batch size, record size, and the difference between
-//! throughput and latency — and prints `barnabas` beside `rdkafka` for each.
+//! throughput and latency — and prints `barnabas` (on both `glommio` and
+//! `tokio`) beside `rdkafka` and `rskafka` for each.
 //!
 //! **It is built to find the cells where we lose.** The interesting output is
 //! not the row where a native client beats a C library on batched throughput;
 //! it is the row where librdkafka's internal accumulator beats an API that
 //! sends when it is told to. Those rows are marked.
+//!
+//! # Controls
+//!
+//! - `KAFKA_BOOTSTRAP`: comma-separated broker list (default `127.0.0.1:9092`).
+//! - `BARNABAS_CELLS`: comma-separated sections (`decode`, `encode`, `produce`,
+//!   `latency`, `cores`, `consume`, `compression`, `e2e`, `pipeline`, `idle`,
+//!   `soak`). Defaults to everything except `soak`.
+//! - `BARNABAS_RUNTIME`: `glommio`, `tokio`, or `both` (default `both`).
+//! - `BARNABAS_NO_COMPETITORS`: set to `1` to skip `rdkafka` and `rskafka`.
+//! - `BARNABAS_CONSUME_RECORDS`: record count for `consume` (default `1_000_000`).
+//! - `BARNABAS_SOAK_SECONDS`: duration for `soak` (opt-in unless `soak` is in
+//!   `BARNABAS_CELLS`, in which case it defaults to `30`).
+//! - `BARNABAS_DEBUG`: print extra poll/fetch diagnostics to stderr.
 //!
 //! # Fairness
 //!
@@ -21,15 +35,105 @@
 //! cargo run -p barnabas-bench --release
 //! ```
 
+use std::future::Future;
 use std::time::{Duration, Instant};
 
-use barnabas_client::{ConsumerRecords, ProducerRecord};
-use barnabas_glommio::CompressionCodec;
+use barnabas_client::producer::CompressionCodec;
+use barnabas_client::{Consumer, ConsumerRecords, Producer, ProducerRecord, Transport};
+use barnabas_core::IsolationLevel;
 use bytes::Bytes;
 use rdkafka::config::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 
 const PARTITIONS: i32 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeMode {
+    Glommio,
+    Tokio,
+    Both,
+}
+
+impl RuntimeMode {
+    fn from_env() -> Self {
+        match std::env::var("BARNABAS_RUNTIME")
+            .unwrap_or_else(|_| "both".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "glommio" => Self::Glommio,
+            "tokio" => Self::Tokio,
+            "both" | "" => Self::Both,
+            other => {
+                panic!("invalid BARNABAS_RUNTIME={other:?} (expected glommio, tokio, or both)")
+            }
+        }
+    }
+
+    fn glommio(self) -> bool {
+        matches!(self, Self::Glommio | Self::Both)
+    }
+
+    fn tokio(self) -> bool {
+        matches!(self, Self::Tokio | Self::Both)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Glommio => "glommio",
+            Self::Tokio => "tokio",
+            Self::Both => "glommio+tokio",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeKind {
+    Glommio,
+    Tokio,
+}
+
+impl RuntimeKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Glommio => "glommio",
+            Self::Tokio => "tokio",
+        }
+    }
+}
+
+fn run_glommio<F, R>(f: F) -> R
+where
+    F: Future<Output = R>,
+{
+    glommio::LocalExecutorBuilder::default()
+        .make()
+        .expect("executor")
+        .run(f)
+}
+
+fn run_tokio<F, R>(f: F) -> R
+where
+    F: Future<Output = R>,
+{
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(f)
+}
+
+fn want_competitors() -> bool {
+    !matches!(
+        std::env::var("BARNABAS_NO_COMPETITORS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
 
 /// Records in the consume cell. Overridable because a fetch loop pays a fixed
 /// cost at the end — the last poll of each broker waits out `max_wait` with
@@ -56,14 +160,21 @@ fn brokers() -> Vec<String> {
 }
 
 /// Which sections to run, as a comma-separated list in `BARNABAS_CELLS`
-/// (`produce`, `latency`, `cores`, `consume`, `compression`, `e2e`, `idle`).
-/// Everything by default. A single cell takes seconds; the whole matrix takes
-/// minutes, and re-measuring one of them should not cost the others.
+/// (`decode`, `encode`, `produce`, `latency`, `cores`, `consume`,
+/// `compression`, `e2e`, `pipeline`, `idle`, `soak`).
+/// Everything except `soak` by default. A single cell takes seconds; the whole
+/// matrix takes minutes, and re-measuring one of them should not cost the others.
 fn want(section: &str) -> bool {
     match std::env::var("BARNABAS_CELLS") {
         Ok(list) => list.split(',').any(|s| s.trim() == section),
-        Err(_) => true,
+        Err(_) => section != "soak",
     }
+}
+
+fn explicitly_requested(section: &str) -> bool {
+    std::env::var("BARNABAS_CELLS")
+        .ok()
+        .is_some_and(|list| list.split(',').any(|s| s.trim() == section))
 }
 
 fn topic(prefix: &str) -> String {
@@ -137,31 +248,81 @@ fn payload(bytes: usize) -> Bytes {
     Bytes::from(vec![b'x'; bytes])
 }
 
-// ── barnabas ──────────────────────────────────────────────────────────────────
+/// Format an optional rate column, printing `"-"` when skipped.
+fn fmt_rate(rate: Option<f64>) -> String {
+    match rate {
+        Some(v) if !v.is_nan() => format!("{v:>12.0}"),
+        _ => format!("{:>12}", "-"),
+    }
+}
 
-fn barnabas_produce(topic: &str, cell: &Cell) -> Duration {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+fn fmt_ms(dur: Option<Duration>) -> String {
+    match dur {
+        Some(d) => format!("{:>9.3} ms", d.as_secs_f64() * 1e3),
+        None => format!("{:>12}", "-"),
+    }
+}
 
-    runtime.block_on(async {
-        let mut producer =
-            barnabas_tokio::Producer::idempotent(barnabas_tokio::Tokio, &brokers(), "bench")
-                .await
-                .expect("producer");
+fn fmt_ratio(num: Option<f64>, den: Option<f64>) -> String {
+    match (num, den) {
+        (Some(n), Some(d)) if !n.is_nan() && !d.is_nan() && d > 0.0 => format!("{:>6.2}x", n / d),
+        _ => format!("{:>7}", "-"),
+    }
+}
 
-        let value = payload(cell.value_bytes);
-        let batch: Vec<ProducerRecord> = (0..cell.batch)
-            .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
-            .collect();
+// ── memory diagnostics ───────────────────────────────────────────────────────
 
-        let start = Instant::now();
-        for _ in 0..(cell.records / cell.batch) {
-            producer.send_keyed(topic, &batch).await.expect("send");
-        }
-        start.elapsed()
-    })
+fn proc_status_kib(field: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|line| {
+                line.strip_prefix(field)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// Current resident set size in KiB, straight from `/proc/self/status`.
+fn rss_kib() -> u64 {
+    proc_status_kib("VmRSS:")
+}
+
+/// Peak resident set size in KiB (`VmHWM`), straight from `/proc/self/status`.
+fn peak_rss_kib() -> u64 {
+    proc_status_kib("VmHWM:")
+}
+
+// ── barnabas (runtime-generic cores) ─────────────────────────────────────────
+//
+// Because `Producer<T>` and `Consumer<T>` are generic over `Transport`, writing
+// each workload once over `T: Transport` guarantees glommio and tokio execute
+// the exact same request sequence, batching, and assertions.
+
+async fn produce_inner<T: Transport>(transport: T, topic: &str, cell: &Cell) -> Duration {
+    let mut producer = Producer::idempotent(transport, &brokers(), "bench")
+        .await
+        .expect("producer");
+
+    let value = payload(cell.value_bytes);
+    let batch: Vec<ProducerRecord> = (0..cell.batch)
+        .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
+        .collect();
+
+    let start = Instant::now();
+    for _ in 0..(cell.records / cell.batch) {
+        producer.send_keyed(topic, &batch).await.expect("send");
+    }
+    start.elapsed()
+}
+
+fn barnabas_produce(rt: RuntimeKind, topic: &str, cell: &Cell) -> Duration {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(produce_inner(barnabas_glommio::Glommio, topic, cell)),
+        RuntimeKind::Tokio => run_tokio(produce_inner(barnabas_tokio::Tokio, topic, cell)),
+    }
 }
 
 /// The same shape rskafka's cell uses: **a whole batch to one partition**,
@@ -172,221 +333,243 @@ fn barnabas_produce(topic: &str, cell: &Cell) -> Duration {
 /// where rskafka's per-partition client sends one. At batch 1 000 that costs
 /// nothing and the batching wins; at batch 10 it is three round trips against
 /// one, and comparing them is comparing different work.
-fn barnabas_produce_one_partition(topic: &str, cell: &Cell) -> Duration {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+async fn produce_one_partition_inner<T: Transport>(
+    transport: T,
+    topic: &str,
+    cell: &Cell,
+) -> Duration {
+    let mut producer = Producer::idempotent(transport, &brokers(), "bench")
+        .await
+        .expect("producer");
 
-    runtime.block_on(async {
-        let mut producer =
-            barnabas_tokio::Producer::idempotent(barnabas_tokio::Tokio, &brokers(), "bench")
-                .await
-                .expect("producer");
+    let value = payload(cell.value_bytes);
+    let batch: Vec<ProducerRecord> = (0..cell.batch)
+        .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
+        .collect();
 
-        let value = payload(cell.value_bytes);
-        let batch: Vec<ProducerRecord> = (0..cell.batch)
-            .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
-            .collect();
+    let start = Instant::now();
+    for round in 0..(cell.records / cell.batch) {
+        let partition = (round % PARTITIONS as usize) as i32;
+        producer.send(topic, partition, &batch).await.expect("send");
+    }
+    start.elapsed()
+}
 
+fn barnabas_produce_one_partition(rt: RuntimeKind, topic: &str, cell: &Cell) -> Duration {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(produce_one_partition_inner(
+            barnabas_glommio::Glommio,
+            topic,
+            cell,
+        )),
+        RuntimeKind::Tokio => run_tokio(produce_one_partition_inner(
+            barnabas_tokio::Tokio,
+            topic,
+            cell,
+        )),
+    }
+}
+
+async fn latency_inner<T: Transport>(
+    transport: T,
+    topic: &str,
+    samples: usize,
+    value_bytes: usize,
+) -> Latency {
+    let mut producer = Producer::idempotent(transport, &brokers(), "bench")
+        .await
+        .expect("producer");
+
+    let value = payload(value_bytes);
+    let mut latencies = Vec::with_capacity(samples);
+    for i in 0..samples {
+        let record = vec![ProducerRecord::new(
+            Some(Bytes::from(format!("k{i}"))),
+            Some(value.clone()),
+        )];
         let start = Instant::now();
-        for round in 0..(cell.records / cell.batch) {
-            let partition = (round % PARTITIONS as usize) as i32;
-            producer.send(topic, partition, &batch).await.expect("send");
-        }
-        start.elapsed()
-    })
+        producer.send_keyed(topic, &record).await.expect("send");
+        latencies.push(start.elapsed());
+    }
+    Latency { samples: latencies }
 }
 
-fn barnabas_latency(topic: &str, samples: usize, value_bytes: usize) -> Latency {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-
-    runtime.block_on(async {
-        let mut producer =
-            barnabas_tokio::Producer::idempotent(barnabas_tokio::Tokio, &brokers(), "bench")
-                .await
-                .expect("producer");
-
-        let value = payload(value_bytes);
-        let mut latencies = Vec::with_capacity(samples);
-        for i in 0..samples {
-            let record = vec![ProducerRecord::new(
-                Some(Bytes::from(format!("k{i}"))),
-                Some(value.clone()),
-            )];
-            let start = Instant::now();
-            producer.send_keyed(topic, &record).await.expect("send");
-            latencies.push(start.elapsed());
-        }
-        Latency { samples: latencies }
-    })
+fn barnabas_latency(rt: RuntimeKind, topic: &str, samples: usize, value_bytes: usize) -> Latency {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(latency_inner(
+            barnabas_glommio::Glommio,
+            topic,
+            samples,
+            value_bytes,
+        )),
+        RuntimeKind::Tokio => run_tokio(latency_inner(
+            barnabas_tokio::Tokio,
+            topic,
+            samples,
+            value_bytes,
+        )),
+    }
 }
 
-fn barnabas_consume(topic: &str, expect: usize) -> Duration {
-    let topic = topic.to_owned();
-    glommio::LocalExecutorBuilder::default()
-        .make()
-        .expect("executor")
-        .run(async move {
-            // **One consumer for every partition.** All eight travel in one
-            // Fetch to the broker that leads them, over one connection.
-            let mut consumer = barnabas_glommio::Consumer::new(
-                barnabas_glommio::Glommio,
-                &brokers(),
-                "bench",
-                barnabas_core::IsolationLevel::ReadCommitted,
-            )
+#[derive(Debug, Clone, Copy)]
+enum ConsumeMode {
+    /// Exact original harness loop: counts `ConsumerRecords::len()` without
+    /// materialising record values. Kept for continuity with `PERF.md`.
+    BatchLen,
+    /// Iterates every `RecordRef` and calls `rec.value()` (materialising the
+    /// `Bytes` slice for every record), so payload materialisation is honestly
+    /// inside the measurement.
+    ReadValues,
+}
+
+async fn consume_inner<T: Transport>(
+    transport: T,
+    rt_name: &str,
+    topic: &str,
+    expect: usize,
+    mode: ConsumeMode,
+) -> Duration {
+    // **One consumer for every partition.** All eight travel in one
+    // Fetch to the broker that leads them, over one connection.
+    let mut consumer = Consumer::new(
+        transport,
+        &brokers(),
+        "bench",
+        IsolationLevel::ReadCommitted,
+    )
+    .await
+    .expect("consumer");
+    for partition in 0..PARTITIONS {
+        consumer
+            .assign(topic, partition, barnabas_client::EARLIEST)
             .await
-            .expect("consumer");
-            for partition in 0..PARTITIONS {
-                consumer
-                    .assign(&topic, partition, barnabas_glommio::EARLIEST)
-                    .await
-                    .expect("assign");
-            }
-            consumer.set_max_wait(Duration::from_millis(100));
+            .expect("assign");
+    }
+    consumer.set_max_wait(Duration::from_millis(100));
 
-            let start = Instant::now();
-            let mut seen = 0;
-            let mut polls = 0u64;
-            while seen < expect {
-                let groups = consumer.poll().await.expect("fetch");
-                let got: usize = groups.iter().map(ConsumerRecords::len).sum();
-                if got == 0 {
-                    break;
+    let start = Instant::now();
+    let mut seen = 0usize;
+    let mut polls = 0u64;
+    let mut total_bytes = 0usize;
+    while seen < expect {
+        let groups = consumer.poll().await.expect("fetch");
+        let got: usize = match mode {
+            ConsumeMode::BatchLen => groups.iter().map(ConsumerRecords::len).sum(),
+            ConsumeMode::ReadValues => {
+                let mut count = 0usize;
+                for group in &groups {
+                    for rec in group.iter() {
+                        if let Some(v) = rec.value() {
+                            total_bytes += v.len();
+                            std::hint::black_box(&v);
+                        }
+                        count += 1;
+                    }
                 }
-                seen += got;
-                polls += 1;
+                count
             }
-            assert_eq!(seen, expect, "barnabas consumed {seen} of {expect}");
-            if std::env::var("BARNABAS_DEBUG").is_ok() {
-                eprintln!(
-                    "  barnabas: {polls} polls, {:.0} records/poll",
-                    seen as f64 / polls as f64
-                );
-            }
-            start.elapsed()
-        })
+        };
+        if got == 0 {
+            break;
+        }
+        seen += got;
+        polls += 1;
+    }
+    std::hint::black_box(total_bytes);
+    assert_eq!(
+        seen, expect,
+        "barnabas/{rt_name} consumed {seen} of {expect}"
+    );
+    if std::env::var("BARNABAS_DEBUG").is_ok() {
+        eprintln!(
+            "  barnabas/{rt_name}: {polls} polls, {:.0} records/poll",
+            seen as f64 / polls as f64
+        );
+    }
+    start.elapsed()
 }
 
-// ── rdkafka ──────────────────────────────────────────────────────────────────
-
-/// librdkafka at its best: no linger, big batches, big queue.
-fn rdkafka_producer(linger_ms: &str) -> FutureProducer {
-    ClientConfig::new()
-        .set("bootstrap.servers", broker())
-        .set("acks", "all")
-        .set("enable.idempotence", "true")
-        .set("linger.ms", linger_ms)
-        .set("batch.num.messages", "10000")
-        .set("batch.size", "1048576")
-        .set("queue.buffering.max.messages", "2000000")
-        .set("queue.buffering.max.kbytes", "2097152")
-        .create()
-        .expect("producer")
+fn barnabas_consume(rt: RuntimeKind, topic: &str, expect: usize, mode: ConsumeMode) -> Duration {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(consume_inner(
+            barnabas_glommio::Glommio,
+            rt.name(),
+            topic,
+            expect,
+            mode,
+        )),
+        RuntimeKind::Tokio => run_tokio(consume_inner(
+            barnabas_tokio::Tokio,
+            rt.name(),
+            topic,
+            expect,
+            mode,
+        )),
+    }
 }
 
-fn rdkafka_produce(topic: &str, cell: &Cell) -> Duration {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+/// **One consumer per partition**, the shape this client deliberately replaced.
+async fn consume_per_partition_inner<T: Transport + Copy>(
+    transport: T,
+    rt_name: &str,
+    topic: &str,
+    expect: usize,
+) -> Duration {
+    let mut consumers = Vec::new();
+    for partition in 0..PARTITIONS {
+        let mut consumer = Consumer::for_partition(
+            transport,
+            &brokers(),
+            "bench",
+            topic,
+            partition,
+            barnabas_client::EARLIEST,
+            IsolationLevel::ReadCommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_max_wait(Duration::from_millis(100));
+        consumers.push(consumer);
+    }
 
-    runtime.block_on(async {
-        let producer = rdkafka_producer("0");
-        let value = payload(cell.value_bytes);
-        let keys: Vec<String> = (0..cell.batch).map(|i| format!("k{i}")).collect();
-
-        let start = Instant::now();
-        let mut inflight = Vec::with_capacity(cell.records);
-        for _ in 0..(cell.records / cell.batch) {
-            for key in &keys {
-                inflight.push(
-                    producer
-                        .send_result(FutureRecord::to(topic).key(key).payload(&value[..]))
-                        .expect("enqueue"),
-                );
-            }
+    let start = Instant::now();
+    let mut seen = 0;
+    while seen < expect {
+        let mut got = 0;
+        for consumer in &mut consumers {
+            let groups = consumer.poll().await.expect("fetch");
+            got += groups.iter().map(ConsumerRecords::len).sum::<usize>();
         }
-        for delivery in inflight {
-            delivery.await.expect("delivery").expect("ack");
+        if got == 0 {
+            break;
         }
-        start.elapsed()
-    })
+        seen += got;
+    }
+    assert_eq!(
+        seen, expect,
+        "per-partition/{rt_name} consumed {seen} of {expect}"
+    );
+    start.elapsed()
 }
 
-fn rdkafka_latency(topic: &str, samples: usize, value_bytes: usize) -> Latency {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-
-    runtime.block_on(async {
-        // `linger.ms=0` here too: a per-record latency measurement with a
-        // linger configured is a measurement of the linger.
-        let producer = rdkafka_producer("0");
-        let value = payload(value_bytes);
-        let mut latencies = Vec::with_capacity(samples);
-        for i in 0..samples {
-            let key = format!("k{i}");
-            let start = Instant::now();
-            producer
-                .send_result(FutureRecord::to(topic).key(&key).payload(&value[..]))
-                .expect("enqueue")
-                .await
-                .expect("delivery")
-                .expect("ack");
-            latencies.push(start.elapsed());
-        }
-        Latency { samples: latencies }
-    })
+fn barnabas_consume_per_partition(rt: RuntimeKind, topic: &str, expect: usize) -> Duration {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(consume_per_partition_inner(
+            barnabas_glommio::Glommio,
+            rt.name(),
+            topic,
+            expect,
+        )),
+        RuntimeKind::Tokio => run_tokio(consume_per_partition_inner(
+            barnabas_tokio::Tokio,
+            rt.name(),
+            topic,
+            expect,
+        )),
+    }
 }
 
-fn rdkafka_consume(topic: &str, expect: usize) -> Duration {
-    use rdkafka::consumer::{Consumer as _, StreamConsumer};
-    use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-
-    runtime.block_on(async {
-        let consumer: StreamConsumer = ClientConfig::new()
-            .set("bootstrap.servers", broker())
-            .set("group.id", "bench")
-            .set("enable.auto.commit", "false")
-            // librdkafka's own defaults. An earlier version of this harness
-            // set `fetch.min.bytes=1MiB` and `fetch.wait.max.ms=100` intending
-            // to help throughput; it cut librdkafka's consume rate from ~330k
-            // to ~125k, which would have inflated the ratio below by 2.6x.
-            // Tuning the alternative is how a benchmark lies without anyone
-            // noticing.
-            .create()
-            .expect("consumer");
-
-        let mut tpl = TopicPartitionList::new();
-        for partition in 0..PARTITIONS {
-            tpl.add_partition_offset(topic, partition, Offset::Beginning)
-                .expect("tpl");
-        }
-        consumer.assign(&tpl).expect("assign");
-
-        let start = Instant::now();
-        let mut seen = 0;
-        while seen < expect {
-            match tokio::time::timeout(Duration::from_secs(10), consumer.recv()).await {
-                Ok(Ok(_)) => seen += 1,
-                _ => break,
-            }
-        }
-        assert_eq!(seen, expect, "rdkafka consumed {seen} of {expect}");
-        start.elapsed()
-    })
-}
+// ── many cores ───────────────────────────────────────────────────────────────
 
 /// **The case per-core is built for**: N cores, each owning a slice of the
 /// partitions, each with its own executor, sockets and client.
@@ -394,7 +577,7 @@ fn rdkafka_consume(topic: &str, expect: usize) -> Duration {
 /// Nothing is shared between them — no locks, no work stealing, no cross-core
 /// wakeups — which is the claim the whole design rests on and which every
 /// number above this point failed to exercise.
-fn barnabas_produce_many_cores(topic: &str, cores: usize, cell: &Cell) -> Duration {
+fn barnabas_produce_many_cores_glommio(topic: &str, cores: usize, cell: &Cell) -> Duration {
     assert!(
         cores <= PARTITIONS as usize,
         "a core with no partition of its own would sit idle and flatter the average"
@@ -402,12 +585,6 @@ fn barnabas_produce_many_cores(topic: &str, cores: usize, cell: &Cell) -> Durati
     let per_core = cell.records / cores;
     let partitions_per_core = (PARTITIONS as usize).div_ceil(cores);
 
-    // **Producer setup is not part of the measurement.** The timer used to
-    // start before the threads spawned, so N concurrent `InitProducerId` round
-    // trips landed inside the timed region. Against ~50 ms of actual work a
-    // single 250 ms coordinator backoff cut the reported rate by six, which is
-    // what the unexplained 8-core collapses were. Every core now connects
-    // first, waits, and the clock starts when they are all ready.
     let ready = std::sync::Arc::new(std::sync::Barrier::new(cores + 1));
     let handles: Vec<_> = (0..cores)
         .map(|core| {
@@ -438,18 +615,6 @@ fn barnabas_produce_many_cores(topic: &str, cores: usize, cell: &Cell) -> Durati
                             })
                             .collect();
 
-                        // Each core writes to its own partitions, so nothing
-                        // contends — on the client or on the broker's log.
-                        //
-                        // **Every core count writes to all eight partitions**,
-                        // just split differently. An earlier version had each
-                        // core write to the first partition it owned and no
-                        // others, which meant the 1-core baseline drove a
-                        // single log while the 8-core run drove eight: part of
-                        // what it called client scaling was the broker's
-                        // partition parallelism.
-                        // Batch built before the barrier too: it is setup, not
-                        // work under test.
                         ready.wait();
 
                         let owned: Vec<i32> = (0..PARTITIONS)
@@ -472,6 +637,77 @@ fn barnabas_produce_many_cores(topic: &str, cores: usize, cell: &Cell) -> Durati
         handle.join().expect("core finished");
     }
     start.elapsed()
+}
+
+/// The tokio counterpart to [`barnabas_produce_many_cores_glommio`]: one
+/// multi-threaded tokio runtime with `worker_threads(cores)` driving N spawned
+/// `barnabas_tokio::Producer` tasks, each owning its own slice of partitions.
+///
+/// This exercises tokio's work-stealing runtime (and proves `Producer` and its
+/// futures are `Send`) under the exact same partition layout and barrier setup.
+fn barnabas_produce_many_cores_tokio(topic: &str, cores: usize, cell: &Cell) -> Duration {
+    assert!(
+        cores <= PARTITIONS as usize,
+        "a core with no partition of its own would sit idle and flatter the average"
+    );
+    let per_core = cell.records / cores;
+    let partitions_per_core = (PARTITIONS as usize).div_ceil(cores);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cores)
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    runtime.block_on(async {
+        let ready = std::sync::Arc::new(tokio::sync::Barrier::new(cores + 1));
+        let mut handles = Vec::with_capacity(cores);
+        for core in 0..cores {
+            let ready = std::sync::Arc::clone(&ready);
+            let topic = topic.to_owned();
+            let batch_size = cell.batch;
+            let value_bytes = cell.value_bytes;
+            handles.push(tokio::spawn(async move {
+                let mut producer = barnabas_tokio::Producer::idempotent(
+                    barnabas_tokio::Tokio,
+                    &brokers(),
+                    "bench",
+                )
+                .await
+                .expect("producer");
+
+                let value = payload(value_bytes);
+                let batch: Vec<ProducerRecord> = (0..batch_size)
+                    .map(|i| {
+                        ProducerRecord::new(
+                            Some(Bytes::from(format!("k{core}-{i}"))),
+                            Some(value.clone()),
+                        )
+                    })
+                    .collect();
+
+                ready.wait().await;
+
+                let owned: Vec<i32> = (0..PARTITIONS)
+                    .filter(|p| *p as usize / partitions_per_core == core)
+                    .collect();
+                for round in 0..(per_core / batch_size) {
+                    let partition = owned[round % owned.len()];
+                    producer
+                        .send(&topic, partition, &batch)
+                        .await
+                        .expect("send");
+                }
+            }));
+        }
+
+        ready.wait().await;
+        let start = Instant::now();
+        for handle in handles {
+            handle.await.expect("tokio core task finished");
+        }
+        start.elapsed()
+    })
 }
 
 // ── compression ──────────────────────────────────────────────────────────────
@@ -499,39 +735,425 @@ fn payload_mixed(bytes: usize) -> Bytes {
     Bytes::from(out)
 }
 
-fn barnabas_produce_compressed(topic: &str, cell: &Cell, codec: CompressionCodec) -> Duration {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+async fn produce_compressed_inner<T: Transport>(
+    transport: T,
+    topic: &str,
+    cell: &Cell,
+    codec: CompressionCodec,
+) -> Duration {
+    let mut producer = Producer::idempotent(transport, &brokers(), "bench")
+        .await
+        .expect("producer");
+    producer.set_compression(codec);
 
-    runtime.block_on(async {
-        let mut producer =
-            barnabas_tokio::Producer::idempotent(barnabas_tokio::Tokio, &brokers(), "bench")
-                .await
-                .expect("producer");
-        producer.set_compression(codec);
+    let value = payload_mixed(cell.value_bytes);
+    let batch: Vec<ProducerRecord> = (0..cell.batch)
+        .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
+        .collect();
 
-        let value = payload_mixed(cell.value_bytes);
-        let batch: Vec<ProducerRecord> = (0..cell.batch)
-            .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
-            .collect();
+    let start = Instant::now();
+    for _ in 0..(cell.records / cell.batch) {
+        producer.send_keyed(topic, &batch).await.expect("send");
+    }
+    start.elapsed()
+}
+
+fn barnabas_produce_compressed(
+    rt: RuntimeKind,
+    topic: &str,
+    cell: &Cell,
+    codec: CompressionCodec,
+) -> Duration {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(produce_compressed_inner(
+            barnabas_glommio::Glommio,
+            topic,
+            cell,
+            codec,
+        )),
+        RuntimeKind::Tokio => run_tokio(produce_compressed_inner(
+            barnabas_tokio::Tokio,
+            topic,
+            cell,
+            codec,
+        )),
+    }
+}
+
+// ── pipelining ───────────────────────────────────────────────────────────────
+
+/// Produce with a bounded window of requests in flight per connection.
+///
+/// The caller enqueues `window` batches and flushes them together, which is the
+/// only way to have more than one write outstanding — `send` awaits, so it can
+/// never have two.
+async fn produce_pipelined_inner<T: Transport>(
+    transport: T,
+    topic: &str,
+    cell: &Cell,
+    in_flight: usize,
+) -> Duration {
+    let mut producer = Producer::idempotent(transport, &brokers(), "bench")
+        .await
+        .expect("producer");
+    producer.set_max_in_flight(in_flight);
+
+    let value = payload(cell.value_bytes);
+    let batch: Vec<ProducerRecord> = (0..cell.batch)
+        .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
+        .collect();
+
+    let rounds = cell.records / cell.batch;
+    let start = Instant::now();
+    let mut queued = 0;
+    for round in 0..rounds {
+        // Spread across partitions so this is not one partition's log.
+        let partition = (round % PARTITIONS as usize) as i32;
+        producer
+            .enqueue(topic, partition, &batch)
+            .await
+            .expect("enqueue");
+        queued += 1;
+        if queued == in_flight {
+            producer.flush().await.expect("flush");
+            queued = 0;
+        }
+    }
+    if queued > 0 {
+        producer.flush().await.expect("flush");
+    }
+    start.elapsed()
+}
+
+fn barnabas_produce_pipelined(
+    rt: RuntimeKind,
+    topic: &str,
+    cell: &Cell,
+    in_flight: usize,
+) -> Duration {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(produce_pipelined_inner(
+            barnabas_glommio::Glommio,
+            topic,
+            cell,
+            in_flight,
+        )),
+        RuntimeKind::Tokio => run_tokio(produce_pipelined_inner(
+            barnabas_tokio::Tokio,
+            topic,
+            cell,
+            in_flight,
+        )),
+    }
+}
+
+// ── end-to-end latency ───────────────────────────────────────────────────────
+
+/// **Produce to consume**, which is the latency a pipeline actually feels.
+///
+/// The producer and consumer share one executor/runtime, so this is one client
+/// driving both halves.
+async fn end_to_end_inner<T: Transport + Copy>(
+    transport: T,
+    topic: &str,
+    samples: usize,
+    value_bytes: usize,
+    prefetch: bool,
+) -> Latency {
+    let mut producer = Producer::idempotent(transport, &brokers(), "bench-e2e-producer")
+        .await
+        .expect("producer");
+
+    let mut consumer = Consumer::for_partition(
+        transport,
+        &brokers(),
+        "bench-e2e-consumer",
+        topic,
+        0,
+        barnabas_client::LATEST,
+        IsolationLevel::ReadCommitted,
+    )
+    .await
+    .expect("consumer");
+    consumer.set_max_wait(Duration::from_millis(50));
+    consumer.set_prefetch(prefetch);
+
+    let value = payload(value_bytes);
+    let mut latencies = Vec::with_capacity(samples);
+    for i in 0..samples {
+        let record = vec![ProducerRecord::new(
+            Some(Bytes::from(format!("k{i}"))),
+            Some(value.clone()),
+        )];
+        let start = Instant::now();
+        producer.send(topic, 0, &record).await.expect("send");
+        // Bounded, so a harness mistake shows up as a failure rather
+        // than a process that sits there forever.
+        let mut polls = 0;
+        loop {
+            let groups = consumer.poll().await.expect("fetch");
+            if groups.iter().any(|g| !g.is_empty()) {
+                break;
+            }
+            polls += 1;
+            assert!(polls < 200, "record {i} never arrived");
+        }
+        latencies.push(start.elapsed());
+    }
+    Latency { samples: latencies }
+}
+
+fn barnabas_end_to_end(
+    rt: RuntimeKind,
+    topic: &str,
+    samples: usize,
+    value_bytes: usize,
+    prefetch: bool,
+) -> Latency {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(end_to_end_inner(
+            barnabas_glommio::Glommio,
+            topic,
+            samples,
+            value_bytes,
+            prefetch,
+        )),
+        RuntimeKind::Tokio => run_tokio(end_to_end_inner(
+            barnabas_tokio::Tokio,
+            topic,
+            samples,
+            value_bytes,
+            prefetch,
+        )),
+    }
+}
+
+// ── fetch sessions ───────────────────────────────────────────────────────────
+
+/// The cell KIP-227 exists for: **many partitions, almost all of them idle**.
+async fn idle_polls_inner<T: Transport>(
+    transport: T,
+    topic: &str,
+    partitions: i32,
+    polls: usize,
+    incremental: bool,
+) -> Duration {
+    let mut consumer = Consumer::new(
+        transport,
+        &brokers(),
+        "bench-idle",
+        IsolationLevel::ReadCommitted,
+    )
+    .await
+    .expect("consumer");
+    for partition in 0..partitions {
+        consumer
+            .assign(topic, partition, barnabas_client::EARLIEST)
+            .await
+            .expect("assign");
+    }
+    consumer.set_incremental_fetch(incremental);
+    // **Zero**, so the cell measures request cost rather than the broker's
+    // willingness to wait.
+    consumer.set_max_wait(Duration::ZERO);
+
+    // One poll to establish the session before timing starts.
+    consumer.poll().await.expect("warm-up fetch");
+
+    let start = Instant::now();
+    for _ in 0..polls {
+        consumer.poll().await.expect("fetch");
+    }
+    start.elapsed()
+}
+
+fn barnabas_idle_polls(
+    rt: RuntimeKind,
+    topic: &str,
+    partitions: i32,
+    polls: usize,
+    incremental: bool,
+) -> Duration {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(idle_polls_inner(
+            barnabas_glommio::Glommio,
+            topic,
+            partitions,
+            polls,
+            incremental,
+        )),
+        RuntimeKind::Tokio => run_tokio(idle_polls_inner(
+            barnabas_tokio::Tokio,
+            topic,
+            partitions,
+            polls,
+            incremental,
+        )),
+    }
+}
+
+// ── soak ─────────────────────────────────────────────────────────────────────
+
+/// Produce continuously for `seconds`, reporting the rate and RSS each interval.
+async fn soak_inner<T: Transport>(transport: T, rt_name: &str, topic: &str, seconds: u64) {
+    let mut producer = Producer::idempotent(transport, &brokers(), "bench-soak")
+        .await
+        .expect("producer");
+
+    let value = payload(128);
+    let batch: Vec<ProducerRecord> = (0..1_000)
+        .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
+        .collect();
+
+    let started = Instant::now();
+    let mut window_start = Instant::now();
+    let mut window_records = 0u64;
+    let mut rates = Vec::new();
+    let baseline_rss = rss_kib();
+
+    while started.elapsed().as_secs() < seconds {
+        producer.send_keyed(topic, &batch).await.expect("send");
+        window_records += batch.len() as u64;
+
+        if window_start.elapsed() >= Duration::from_secs(10) {
+            let rate = window_records as f64 / window_start.elapsed().as_secs_f64();
+            println!(
+                "  [{rt_name:<7}] t+{:>4}s  {:>12.0} rec/s   RSS {:>7} KiB (peak {:>7} KiB)",
+                started.elapsed().as_secs(),
+                rate,
+                rss_kib(),
+                peak_rss_kib()
+            );
+            rates.push(rate);
+            window_records = 0;
+            window_start = Instant::now();
+        }
+    }
+
+    if rates.len() >= 2 {
+        let first = rates[0];
+        let last = *rates.last().expect("non-empty");
+        println!(
+            "  [{rt_name:<7}] drift   last window is {:>5.1}% of first; RSS grew {} KiB (peak {} KiB)",
+            last / first * 100.0,
+            rss_kib().saturating_sub(baseline_rss),
+            peak_rss_kib()
+        );
+    }
+}
+
+fn barnabas_soak(rt: RuntimeKind, topic: &str, seconds: u64) {
+    match rt {
+        RuntimeKind::Glommio => run_glommio(soak_inner(
+            barnabas_glommio::Glommio,
+            rt.name(),
+            topic,
+            seconds,
+        )),
+        RuntimeKind::Tokio => {
+            run_tokio(soak_inner(barnabas_tokio::Tokio, rt.name(), topic, seconds))
+        }
+    }
+}
+
+// ── rdkafka ──────────────────────────────────────────────────────────────────
+
+/// librdkafka at its best: no linger, big batches, big queue.
+fn rdkafka_producer(linger_ms: &str) -> FutureProducer {
+    ClientConfig::new()
+        .set("bootstrap.servers", broker())
+        .set("acks", "all")
+        .set("enable.idempotence", "true")
+        .set("linger.ms", linger_ms)
+        .set("batch.num.messages", "10000")
+        .set("batch.size", "1048576")
+        .set("queue.buffering.max.messages", "2000000")
+        .set("queue.buffering.max.kbytes", "2097152")
+        .create()
+        .expect("producer")
+}
+
+fn rdkafka_produce(topic: &str, cell: &Cell) -> Duration {
+    run_tokio(async {
+        let producer = rdkafka_producer("0");
+        let value = payload(cell.value_bytes);
+        let keys: Vec<String> = (0..cell.batch).map(|i| format!("k{i}")).collect();
 
         let start = Instant::now();
+        let mut inflight = Vec::with_capacity(cell.records);
         for _ in 0..(cell.records / cell.batch) {
-            producer.send_keyed(topic, &batch).await.expect("send");
+            for key in &keys {
+                inflight.push(
+                    producer
+                        .send_result(FutureRecord::to(topic).key(key).payload(&value[..]))
+                        .expect("enqueue"),
+                );
+            }
+        }
+        for delivery in inflight {
+            delivery.await.expect("delivery").expect("ack");
         }
         start.elapsed()
     })
 }
 
-fn rdkafka_produce_compressed(topic: &str, cell: &Cell, codec: &str) -> Duration {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+fn rdkafka_latency(topic: &str, samples: usize, value_bytes: usize) -> Latency {
+    run_tokio(async {
+        // `linger.ms=0` here too: a per-record latency measurement with a
+        // linger configured is a measurement of the linger.
+        let producer = rdkafka_producer("0");
+        let value = payload(value_bytes);
+        let mut latencies = Vec::with_capacity(samples);
+        for i in 0..samples {
+            let key = format!("k{i}");
+            let start = Instant::now();
+            producer
+                .send_result(FutureRecord::to(topic).key(&key).payload(&value[..]))
+                .expect("enqueue")
+                .await
+                .expect("delivery")
+                .expect("ack");
+            latencies.push(start.elapsed());
+        }
+        Latency { samples: latencies }
+    })
+}
 
-    runtime.block_on(async {
+fn rdkafka_consume(topic: &str, expect: usize) -> Duration {
+    use rdkafka::consumer::{Consumer as _, StreamConsumer};
+    use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
+
+    run_tokio(async {
+        let consumer: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", broker())
+            .set("group.id", "bench")
+            .set("enable.auto.commit", "false")
+            // librdkafka's own defaults. See PERF.md.
+            .create()
+            .expect("consumer");
+
+        let mut tpl = TopicPartitionList::new();
+        for partition in 0..PARTITIONS {
+            tpl.add_partition_offset(topic, partition, Offset::Beginning)
+                .expect("tpl");
+        }
+        consumer.assign(&tpl).expect("assign");
+
+        let start = Instant::now();
+        let mut seen = 0;
+        while seen < expect {
+            match tokio::time::timeout(Duration::from_secs(10), consumer.recv()).await {
+                Ok(Ok(_)) => seen += 1,
+                _ => break,
+            }
+        }
+        assert_eq!(seen, expect, "rdkafka consumed {seen} of {expect}");
+        start.elapsed()
+    })
+}
+
+fn rdkafka_produce_compressed(topic: &str, cell: &Cell, codec: &str) -> Duration {
+    run_tokio(async {
         let producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", broker())
             .set("acks", "all")
@@ -563,124 +1185,11 @@ fn rdkafka_produce_compressed(topic: &str, cell: &Cell, codec: &str) -> Duration
     })
 }
 
-// ── pipelining ───────────────────────────────────────────────────────────────
-
-/// Produce with a bounded window of requests in flight per connection.
-///
-/// The caller enqueues `window` batches and flushes them together, which is the
-/// only way to have more than one write outstanding — `send` awaits, so it can
-/// never have two.
-fn barnabas_produce_pipelined(topic: &str, cell: &Cell, in_flight: usize) -> Duration {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-
-    runtime.block_on(async {
-        let mut producer =
-            barnabas_tokio::Producer::idempotent(barnabas_tokio::Tokio, &brokers(), "bench")
-                .await
-                .expect("producer");
-        producer.set_max_in_flight(in_flight);
-
-        let value = payload(cell.value_bytes);
-        let batch: Vec<ProducerRecord> = (0..cell.batch)
-            .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
-            .collect();
-
-        let rounds = cell.records / cell.batch;
-        let start = Instant::now();
-        let mut queued = 0;
-        for round in 0..rounds {
-            // Spread across partitions so this is not one partition's log.
-            let partition = (round % PARTITIONS as usize) as i32;
-            producer
-                .enqueue(topic, partition, &batch)
-                .await
-                .expect("enqueue");
-            queued += 1;
-            if queued == in_flight {
-                producer.flush().await.expect("flush");
-                queued = 0;
-            }
-        }
-        if queued > 0 {
-            producer.flush().await.expect("flush");
-        }
-        start.elapsed()
-    })
-}
-
-// ── end-to-end latency ───────────────────────────────────────────────────────
-
-/// **Produce to consume**, which is the latency a pipeline actually feels.
-///
-/// The producer and consumer share one executor, so this is one core doing both
-/// halves — the shape a per-core stream processor has.
-fn barnabas_end_to_end(topic: &str, samples: usize, value_bytes: usize, prefetch: bool) -> Latency {
-    let topic = topic.to_owned();
-    glommio::LocalExecutorBuilder::default()
-        .make()
-        .expect("executor")
-        .run(async move {
-            let mut producer = barnabas_glommio::Producer::idempotent(
-                barnabas_glommio::Glommio,
-                &brokers(),
-                "bench-e2e-producer",
-            )
-            .await
-            .expect("producer");
-
-            let mut consumer = barnabas_glommio::Consumer::for_partition(
-                barnabas_glommio::Glommio,
-                &brokers(),
-                "bench-e2e-consumer",
-                &topic,
-                0,
-                barnabas_glommio::LATEST,
-                barnabas_core::IsolationLevel::ReadCommitted,
-            )
-            .await
-            .expect("consumer");
-            consumer.set_max_wait(Duration::from_millis(50));
-            consumer.set_prefetch(prefetch);
-
-            let value = payload(value_bytes);
-            let mut latencies = Vec::with_capacity(samples);
-            for i in 0..samples {
-                let record = vec![ProducerRecord::new(
-                    Some(Bytes::from(format!("k{i}"))),
-                    Some(value.clone()),
-                )];
-                let start = Instant::now();
-                producer.send(&topic, 0, &record).await.expect("send");
-                // Bounded, so a harness mistake shows up as a failure rather
-                // than a process that sits there forever.
-                let mut polls = 0;
-                loop {
-                    let groups = consumer.poll().await.expect("fetch");
-                    if groups.iter().any(|g| !g.is_empty()) {
-                        break;
-                    }
-                    polls += 1;
-                    assert!(polls < 200, "record {i} never arrived");
-                }
-                latencies.push(start.elapsed());
-            }
-            Latency { samples: latencies }
-        })
-}
-
 fn rdkafka_end_to_end(topic: &str, samples: usize, value_bytes: usize) -> Latency {
     use rdkafka::consumer::{Consumer as _, StreamConsumer};
     use rdkafka::{Offset, TopicPartitionList};
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-
-    runtime.block_on(async {
+    run_tokio(async {
         let producer = rdkafka_producer("0");
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", broker())
@@ -699,11 +1208,6 @@ fn rdkafka_end_to_end(topic: &str, samples: usize, value_bytes: usize) -> Latenc
         for i in 0..samples {
             let key = format!("k{i}");
             let start = Instant::now();
-            // **Partition 0 explicitly.** Keyed records would be spread over
-            // all eight partitions while the consumer holds only one, so most
-            // would never arrive and the loop would block forever — which is
-            // exactly what it did. The barnabas side pins partition 0 too, so
-            // the two measure the same path.
             producer
                 .send_result(
                     FutureRecord::to(topic)
@@ -725,134 +1229,6 @@ fn rdkafka_end_to_end(topic: &str, samples: usize, value_bytes: usize) -> Latenc
     })
 }
 
-// ── fetch sessions ───────────────────────────────────────────────────────────
-
-/// The cell KIP-227 exists for: **many partitions, almost all of them idle**.
-///
-/// A full fetch names every partition and its offset on every poll. An
-/// incremental one names only what moved, which is nothing here. Every cell
-/// elsewhere in this file keeps every partition busy, which is precisely the
-/// workload where the feature does nothing — so without this it was shipped
-/// unmeasured.
-fn barnabas_idle_polls(topic: &str, partitions: i32, polls: usize, incremental: bool) -> Duration {
-    let topic = topic.to_owned();
-    glommio::LocalExecutorBuilder::default()
-        .make()
-        .expect("executor")
-        .run(async move {
-            let mut consumer = barnabas_glommio::Consumer::new(
-                barnabas_glommio::Glommio,
-                &brokers(),
-                "bench-idle",
-                barnabas_core::IsolationLevel::ReadCommitted,
-            )
-            .await
-            .expect("consumer");
-            for partition in 0..partitions {
-                consumer
-                    .assign(&topic, partition, barnabas_glommio::EARLIEST)
-                    .await
-                    .expect("assign");
-            }
-            consumer.set_incremental_fetch(incremental);
-            // **Zero**, so the cell measures request cost rather than the
-            // broker's willingness to wait. At 1 ms every poll was floor-bound
-            // at ~1.2 ms and the two configurations came out within 1% of each
-            // other — a cell that could not have shown a difference if there
-            // was one.
-            consumer.set_max_wait(Duration::ZERO);
-
-            // One poll to establish the session before timing starts.
-            consumer.poll().await.expect("warm-up fetch");
-
-            let start = Instant::now();
-            for _ in 0..polls {
-                consumer.poll().await.expect("fetch");
-            }
-            start.elapsed()
-        })
-}
-
-// ── soak ─────────────────────────────────────────────────────────────────────
-
-/// Resident set size in KiB, straight from `/proc/self/statm`.
-fn rss_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| {
-            s.split_whitespace()
-                .nth(1)
-                .and_then(|v| v.parse::<u64>().ok())
-        })
-        .map_or(0, |pages| pages * 4)
-}
-
-/// Produce continuously for `seconds`, reporting the rate and RSS each interval.
-///
-/// Everything else here is a burst of a few seconds, which says nothing about
-/// what happens after an hour or whether memory settles. Opt-in via
-/// `BARNABAS_SOAK_SECONDS` because it is slow by construction.
-fn barnabas_soak(topic: &str, seconds: u64) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-
-    runtime.block_on(async {
-        let mut producer =
-            barnabas_tokio::Producer::idempotent(barnabas_tokio::Tokio, &brokers(), "bench-soak")
-                .await
-                .expect("producer");
-
-        let value = payload(128);
-        let batch: Vec<ProducerRecord> = (0..1_000)
-            .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
-            .collect();
-
-        let started = Instant::now();
-        let mut window_start = Instant::now();
-        let mut window_records = 0u64;
-        let mut rates = Vec::new();
-        let baseline_rss = rss_kib();
-
-        while started.elapsed().as_secs() < seconds {
-            producer.send_keyed(topic, &batch).await.expect("send");
-            window_records += batch.len() as u64;
-
-            if window_start.elapsed() >= Duration::from_secs(10) {
-                let rate = window_records as f64 / window_start.elapsed().as_secs_f64();
-                println!(
-                    "  t+{:>4}s          {:>12.0} rec/s     RSS {:>7} KiB",
-                    started.elapsed().as_secs(),
-                    rate,
-                    rss_kib()
-                );
-                rates.push(rate);
-                window_records = 0;
-                window_start = Instant::now();
-            }
-        }
-
-        if rates.len() >= 2 {
-            let first = rates[0];
-            let last = *rates.last().expect("non-empty");
-            println!(
-                "  drift             last window is {:>5.1}% of the first; RSS grew {} KiB",
-                last / first * 100.0,
-                rss_kib().saturating_sub(baseline_rss)
-            );
-        }
-    });
-}
-
-/// The same shape as [`barnabas_produce_many_cores`], for librdkafka: **N
-/// independent clients**, each owning its own partitions of one topic.
-///
-/// Threads rather than pinned executors, deliberately. librdkafka runs its own
-/// background sender threads and pinning the calling thread would not pin
-/// those, so pinning would constrain the API thread and nothing else. This
-/// gives it the shape it is built for: N clients, each accumulating and
-/// sending on its own schedule.
 fn rdkafka_produce_many_clients(topic: &str, clients: usize, cell: &Cell) -> Duration {
     assert!(clients <= PARTITIONS as usize);
     let per_client = cell.records / clients;
@@ -876,8 +1252,6 @@ fn rdkafka_produce_many_clients(topic: &str, clients: usize, cell: &Cell) -> Dur
                         .filter(|p| *p as usize / partitions_per_client == client)
                         .collect();
 
-                    // Connection setup excluded from the timing, as it is for
-                    // barnabas.
                     ready.wait();
 
                     let mut waits = Vec::with_capacity(per_client);
@@ -911,110 +1285,7 @@ fn rdkafka_produce_many_clients(topic: &str, clients: usize, cell: &Cell) -> Dur
     start.elapsed()
 }
 
-/// The same consume loop on **tokio**, to separate the runtime from the code.
-///
-/// If this matches the glommio number, the gap to rskafka is in what this
-/// client does per record, not in which executor it does it on.
-fn barnabas_consume_tokio(topic: &str, expect: usize) -> Duration {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-
-    runtime.block_on(async {
-        let mut consumer = barnabas_tokio::Consumer::new(
-            barnabas_tokio::Tokio,
-            &brokers(),
-            "bench",
-            barnabas_core::IsolationLevel::ReadCommitted,
-        )
-        .await
-        .expect("consumer");
-        for partition in 0..PARTITIONS {
-            consumer
-                .assign(topic, partition, barnabas_tokio::EARLIEST)
-                .await
-                .expect("assign");
-        }
-        consumer.set_max_wait(Duration::from_millis(100));
-
-        let start = Instant::now();
-        let mut seen = 0;
-        while seen < expect {
-            let groups = consumer.poll().await.expect("fetch");
-            let got: usize = groups.iter().map(ConsumerRecords::len).sum();
-            if got == 0 {
-                break;
-            }
-            seen += got;
-        }
-        assert_eq!(seen, expect, "barnabas/tokio consumed {seen} of {expect}");
-        start.elapsed()
-    })
-}
-
-/// **One consumer per partition**, the shape this client deliberately replaced.
-///
-/// Eight consumers means eight connections and eight `Fetch` requests per
-/// round, against one request per broker for the batched shape. If this is
-/// faster, the consume gap is connection parallelism rather than anything in
-/// the decode path — and the per-broker batching that makes this client cheap
-/// for a broker to serve costs throughput on a bulk read.
-fn barnabas_consume_per_partition(topic: &str, expect: usize) -> Duration {
-    let topic = topic.to_owned();
-    glommio::LocalExecutorBuilder::default()
-        .make()
-        .expect("executor")
-        .run(async move {
-            let mut consumers = Vec::new();
-            for partition in 0..PARTITIONS {
-                let mut consumer = barnabas_glommio::Consumer::for_partition(
-                    barnabas_glommio::Glommio,
-                    &brokers(),
-                    "bench",
-                    &topic,
-                    partition,
-                    barnabas_glommio::EARLIEST,
-                    barnabas_core::IsolationLevel::ReadCommitted,
-                )
-                .await
-                .expect("consumer");
-                consumer.set_max_wait(Duration::from_millis(100));
-                consumers.push(consumer);
-            }
-
-            let start = Instant::now();
-            let mut seen = 0;
-            while seen < expect {
-                let mut got = 0;
-                for consumer in &mut consumers {
-                    let groups = consumer.poll().await.expect("fetch");
-                    got += groups.iter().map(ConsumerRecords::len).sum::<usize>();
-                }
-                if got == 0 {
-                    break;
-                }
-                seen += got;
-            }
-            assert_eq!(seen, expect, "per-partition consumed {seen} of {expect}");
-            start.elapsed()
-        })
-}
-
 // ── rskafka ──────────────────────────────────────────────────────────────────
-//
-// The other pure-Rust client, and the closest peer to this one: async, no C
-// library, no background thread pool. Two differences shape every number below
-// and neither is a criticism — they are design choices.
-//
-// - **A client is bound to one partition.** `partition_client(topic, p)` is the
-//   unit, so eight partitions mean eight clients and eight connections, and a
-//   write to eight partitions is eight requests. This client's whole produce
-//   path is built the other way round: one request per *broker*, carrying every
-//   partition it leads.
-// - **No idempotent producer.** `acks` is -1 as ours is, but there are no
-//   sequence numbers, so rskafka does less work per batch than we do. That
-//   favours rskafka here.
 
 fn rskafka_client(runtime: &tokio::runtime::Runtime) -> rskafka::client::Client {
     runtime.block_on(async {
@@ -1124,26 +1395,15 @@ fn rskafka_consume(topic: &str, expect: usize) -> Duration {
     })
 }
 
-// ── decode, in isolation ─────────────────────────────────────────────────────
+// ── offline microbenchmarks: decode & encode in isolation ────────────────────
 //
-// No broker, no sockets. One record batch in memory, decoded by both clients,
-// so the per-record cost that the consume cell only hints at can be attributed.
-//
-// The two suspects from profiling the consume gap:
-//   1. `Bytes` refcounting — every key and value is a slice into the fetch
-//      buffer, so a million records is two million atomic increments and as
-//      many decrements. rskafka copies into `Vec<u8>` instead.
-//   2. Struct size — `kafka_protocol`'s `Record` carries producer id, epoch,
-//      sequence, timestamp type, two flags and an `IndexMap` of headers.
+// No broker, no sockets. One record batch in memory, so per-record codec and
+// materialisation costs can be measured cleanly without broker or loopback noise.
 
-/// One record batch, encoded the way a broker would send it.
-fn encoded_batch(count: usize, value_bytes: usize) -> Bytes {
-    use kafka_protocol::records::{
-        Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
-    };
+fn make_protocol_records(count: usize, value: &Bytes) -> Vec<kafka_protocol::records::Record> {
+    use kafka_protocol::records::{Record, TimestampType};
 
-    let value = payload(value_bytes);
-    let records: Vec<Record> = (0..count)
+    (0..count)
         .map(|i| Record {
             transactional: false,
             control: false,
@@ -1153,27 +1413,39 @@ fn encoded_batch(count: usize, value_bytes: usize) -> Bytes {
             timestamp_type: TimestampType::Creation,
             offset: i as i64,
             sequence: i as i32,
-            timestamp: 0,
+            timestamp: 1_700_000_000_000,
             key: Some(Bytes::from(format!("k{i}"))),
             value: Some(value.clone()),
             headers: Default::default(),
         })
-        .collect();
+        .collect()
+}
 
+fn make_producer_records(count: usize, value: &Bytes) -> Vec<ProducerRecord> {
+    (0..count)
+        .map(|i| ProducerRecord::new(Some(Bytes::from(format!("k{i}"))), Some(value.clone())))
+        .collect()
+}
+
+/// One record batch, encoded the way a broker or producer writes it.
+fn encoded_batch_with(count: usize, value: &Bytes, compression: CompressionCodec) -> Bytes {
+    use kafka_protocol::records::{RecordBatchEncoder, RecordEncodeOptions};
+
+    let records = make_protocol_records(count, value);
     let mut buf = bytes::BytesMut::new();
     RecordBatchEncoder::encode(
         &mut buf,
         records.iter(),
         &RecordEncodeOptions {
             version: 2,
-            compression: Compression::None,
+            compression,
         },
     )
     .expect("encode");
     buf.freeze()
 }
 
-fn time<T>(label: &str, iterations: usize, records: usize, mut f: impl FnMut() -> T) {
+fn time<T>(label: &str, iterations: usize, records: usize, mut f: impl FnMut() -> T) -> f64 {
     // One untimed pass, so the first-touch page faults and any lazy
     // initialisation are not charged to the measurement.
     let _ = f();
@@ -1185,17 +1457,44 @@ fn time<T>(label: &str, iterations: usize, records: usize, mut f: impl FnMut() -
     let elapsed = start.elapsed();
     let per_record = elapsed.as_secs_f64() / (iterations * records) as f64;
     println!(
-        "{label:<34} {:>9.1} ns/record   {:>12.0} records/s",
+        "{label:<36} {:>9.1} ns/record   {:>12.0} records/s",
         per_record * 1e9,
         1.0 / per_record
     );
+    per_record
+}
+
+fn time_with_mb<T>(
+    label: &str,
+    iterations: usize,
+    records: usize,
+    raw_batch_bytes: usize,
+    mut f: impl FnMut() -> T,
+) -> f64 {
+    let _ = f();
+
+    let start = Instant::now();
+    for _ in 0..iterations {
+        std::hint::black_box(f());
+    }
+    let elapsed = start.elapsed();
+    let per_record = elapsed.as_secs_f64() / (iterations * records) as f64;
+    let raw_mb_s = (iterations * raw_batch_bytes) as f64 / elapsed.as_secs_f64() / 1e6;
+    println!(
+        "{label:<36} {:>9.1} ns/record   {:>12.0} records/s   {:>8.1} MB/s",
+        per_record * 1e9,
+        1.0 / per_record,
+        raw_mb_s
+    );
+    per_record
 }
 
 fn decode_cell() {
     const COUNT: usize = 1_000;
     const ITERATIONS: usize = 2_000;
 
-    let batch = encoded_batch(COUNT, 128);
+    let value_128 = payload(128);
+    let batch = encoded_batch_with(COUNT, &value_128, CompressionCodec::None);
     println!(
         "\ndecode in isolation: {COUNT} records x 128 B, {} B on the wire\n",
         batch.len()
@@ -1206,18 +1505,67 @@ fn decode_cell() {
         crc32c::crc32c(&batch)
     });
 
-    // What this client does today.
+    // Reference decoders.
     time("kafka-protocol -> Vec<Record>", ITERATIONS, COUNT, || {
         let mut cursor = batch.clone();
         kafka_protocol::records::RecordBatchDecoder::decode(&mut cursor).expect("decode")
     });
-
-    // What rskafka does, on the same bytes.
     time("rskafka -> RecordBatch", ITERATIONS, COUNT, || {
         use rskafka::protocol::traits::ReadType;
         let mut cursor = std::io::Cursor::new(batch.as_ref());
         rskafka::protocol::record::RecordBatch::read(&mut cursor).expect("decode")
     });
+
+    // Production lean decoder in `barnabas-core`, with and without materialising values.
+    time("barnabas_core::decode_lean", ITERATIONS, COUNT, || {
+        barnabas_core::records::decode_lean(&batch)
+            .expect("decode_lean")
+            .expect("handled")
+    });
+    time(
+        "  decode_lean + read values (Bytes)",
+        ITERATIONS,
+        COUNT,
+        || {
+            let batches = barnabas_core::records::decode_lean(&batch)
+                .expect("decode_lean")
+                .expect("handled");
+            let mut total = 0usize;
+            for b in &batches {
+                for r in &b.records {
+                    if let Some(v) = b.value(r) {
+                        total += v.len();
+                        std::hint::black_box(&v);
+                    }
+                }
+            }
+            total
+        },
+    );
+    time(
+        "  decode_lean + key+value (Bytes)",
+        ITERATIONS,
+        COUNT,
+        || {
+            let batches = barnabas_core::records::decode_lean(&batch)
+                .expect("decode_lean")
+                .expect("handled");
+            let mut total = 0usize;
+            for b in &batches {
+                for r in &b.records {
+                    if let Some(k) = b.key(r) {
+                        total += k.len();
+                        std::hint::black_box(&k);
+                    }
+                    if let Some(v) = b.value(r) {
+                        total += v.len();
+                        std::hint::black_box(&v);
+                    }
+                }
+            }
+            total
+        },
+    );
 
     // Suspect 1, isolated: refcounting a slice against copying the same bytes.
     let decoded = {
@@ -1249,7 +1597,7 @@ fn decode_cell() {
         },
     );
 
-    // Where the decode time actually goes.
+    // Where the decode time actually goes (synthetic no-CRC parser baselines).
     time("lean: parse only, keep nothing", ITERATIONS, COUNT, || {
         lean::parse_only(&batch)
     });
@@ -1263,26 +1611,193 @@ fn decode_cell() {
         lean::lean_bytes(&batch)
     });
 
-    // Suspect 2, isolated: moving the decoded records once, which is what the
-    // filter used to do unconditionally and what any extra pass costs.
+    // Suspect 2, isolated: moving the decoded records once.
     time("  move Vec<Record> once", ITERATIONS, COUNT, || {
         decoded.clone().into_iter().collect::<Vec<_>>()
     });
+
+    // Compressed decode across all codecs on realistic 1 KiB mixed payload.
+    const COMP_ITERS: usize = 100;
+    let mixed = payload_mixed(1_024);
+    let raw_bytes = COUNT * 1_024;
+    println!(
+        "\ndecode compressed in isolation: {COUNT} records x 1 KiB mixed payload ({raw_bytes} B raw)\n"
+    );
+    for (codec, name) in [
+        (CompressionCodec::None, "none"),
+        (CompressionCodec::Gzip, "gzip"),
+        (CompressionCodec::Snappy, "snappy"),
+        (CompressionCodec::Lz4, "lz4"),
+        (CompressionCodec::Zstd, "zstd"),
+    ] {
+        let wire = encoded_batch_with(COUNT, &mixed, codec);
+        let pct = wire.len() as f64 / raw_bytes as f64 * 100.0;
+        let label = format!("decode_lean [{name:<6} {:>7} B {pct:>4.1}%]", wire.len());
+        time_with_mb(&label, COMP_ITERS, COUNT, raw_bytes, || {
+            barnabas_core::records::decode_lean(&wire)
+                .expect("decode_lean")
+                .expect("handled")
+        });
+    }
+}
+
+/// Offline batch-encode microbenchmark: isolates `Producer::encode_batch` cost
+/// (`Vec<ProducerRecord>` -> `Vec<kafka_protocol::records::Record>` ->
+/// `RecordBatchEncoder::encode`) and compression codec throughput (especially
+/// LZ4 vs snappy/zstd/gzip) with zero broker or socket noise.
+fn encode_cell() {
+    use kafka_protocol::records::{Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType};
+
+    const COUNT: usize = 1_000;
+    const ITERATIONS: usize = 1_000;
+
+    let value_128 = payload(128);
+    let prod_records_128 = make_producer_records(COUNT, &value_128);
+    let proto_records_128 = make_protocol_records(COUNT, &value_128);
+    let encoded_128 = encoded_batch_with(COUNT, &value_128, CompressionCodec::None);
+    let raw_128 = COUNT * 128;
+
+    println!(
+        "\nencode in isolation: {COUNT} records x 128 B, {} B on the wire\n",
+        encoded_128.len()
+    );
+
+    // Exact reproduction of `barnabas_client::Producer::encode_batch`.
+    let encode_like_producer = |records: &[ProducerRecord], compression: CompressionCodec| {
+        let now = 1_700_000_000_000i64;
+        let encoded: Vec<Record> = records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| Record {
+                transactional: false,
+                control: false,
+                partition_leader_epoch: 0,
+                producer_id: 1,
+                producer_epoch: 0,
+                timestamp_type: TimestampType::Creation,
+                offset: i as i64,
+                sequence: i as i32,
+                timestamp: r.timestamp.unwrap_or(now),
+                key: r.key.clone(),
+                value: r.value.clone(),
+                headers: Default::default(),
+            })
+            .collect();
+        let mut buf = bytes::BytesMut::new();
+        RecordBatchEncoder::encode(
+            &mut buf,
+            encoded.iter(),
+            &RecordEncodeOptions {
+                version: 2,
+                compression,
+            },
+        )
+        .expect("encode");
+        buf.freeze()
+    };
+
+    time_with_mb(
+        "Producer::encode_batch equiv (128B)",
+        ITERATIONS,
+        COUNT,
+        raw_128,
+        || encode_like_producer(&prod_records_128, CompressionCodec::None),
+    );
+    time_with_mb(
+        "  build Vec<Record> only",
+        ITERATIONS,
+        COUNT,
+        raw_128,
+        || {
+            let now = 1_700_000_000_000i64;
+            prod_records_128
+                .iter()
+                .enumerate()
+                .map(|(i, r)| Record {
+                    transactional: false,
+                    control: false,
+                    partition_leader_epoch: 0,
+                    producer_id: 1,
+                    producer_epoch: 0,
+                    timestamp_type: TimestampType::Creation,
+                    offset: i as i64,
+                    sequence: i as i32,
+                    timestamp: r.timestamp.unwrap_or(now),
+                    key: r.key.clone(),
+                    value: r.value.clone(),
+                    headers: Default::default(),
+                })
+                .collect::<Vec<Record>>()
+        },
+    );
+    time_with_mb(
+        "  RecordBatchEncoder::encode only",
+        ITERATIONS,
+        COUNT,
+        raw_128,
+        || {
+            let mut buf = bytes::BytesMut::new();
+            RecordBatchEncoder::encode(
+                &mut buf,
+                proto_records_128.iter(),
+                &RecordEncodeOptions {
+                    version: 2,
+                    compression: CompressionCodec::None,
+                },
+            )
+            .expect("encode");
+            buf.freeze()
+        },
+    );
+    time_with_mb(
+        "  crc32c over encoded batch (floor)",
+        ITERATIONS,
+        COUNT,
+        raw_128,
+        || crc32c::crc32c(&encoded_128),
+    );
+
+    // Compression codecs on realistic 1 KiB mixed payload.
+    const COMP_ITERS: usize = 60;
+    let mixed = payload_mixed(1_024);
+    let prod_records_1k = make_producer_records(COUNT, &mixed);
+    let proto_records_1k = make_protocol_records(COUNT, &mixed);
+    let raw_1k = COUNT * 1_024;
+    println!(
+        "\nencode compressed in isolation: {COUNT} records x 1 KiB mixed payload ({raw_1k} B raw)\n"
+    );
+
+    for (codec, name) in [
+        (CompressionCodec::None, "none"),
+        (CompressionCodec::Gzip, "gzip"),
+        (CompressionCodec::Snappy, "snappy"),
+        (CompressionCodec::Lz4, "lz4"),
+        (CompressionCodec::Zstd, "zstd"),
+    ] {
+        let sample = encode_like_producer(&prod_records_1k, codec);
+        let pct = sample.len() as f64 / raw_1k as f64 * 100.0;
+        let full_label = format!("full  [{name:<6} {:>7} B {pct:>4.1}%]", sample.len());
+        time_with_mb(&full_label, COMP_ITERS, COUNT, raw_1k, || {
+            encode_like_producer(&prod_records_1k, codec)
+        });
+        let enc_label = format!("  enc [{name:<6} pre-built Records]");
+        time_with_mb(&enc_label, COMP_ITERS, COUNT, raw_1k, || {
+            let mut buf = bytes::BytesMut::new();
+            RecordBatchEncoder::encode(
+                &mut buf,
+                proto_records_1k.iter(),
+                &RecordEncodeOptions {
+                    version: 2,
+                    compression: codec,
+                },
+            )
+            .expect("encode");
+            buf.freeze()
+        });
+    }
 }
 
 /// A hand-written record-batch v2 reader, to find out **where the 66 ns go**.
-///
-/// Three variants of the same parse, so parsing can be separated from what is
-/// built out of it:
-///
-/// - `parse only` walks the records and keeps nothing. This is the floor SIMD
-///   would attack: varint decoding and pointer arithmetic.
-/// - `lean (offsets)` stores 24 bytes per record — offset, and the key/value
-///   positions within the batch.
-/// - `lean (Bytes)` stores refcounted slices, like `kafka_protocol` does.
-///
-/// The gap between them is materialisation cost, which no amount of SIMD in
-/// the parser can remove.
 mod lean {
     use bytes::Bytes;
 
@@ -1325,9 +1840,6 @@ mod lean {
             if key_len > 0 {
                 pos += key_len as usize;
             }
-            // The value is not walked: the record's length prefix already says
-            // where the next one starts, and headers would be skipped the same
-            // way. Reading its length keeps the parse honest about the work.
             let _value_len = varint(buf, &mut pos);
             pos = end;
         }
@@ -1393,18 +1905,27 @@ mod lean {
 }
 
 fn main() {
+    let rt_mode = RuntimeMode::from_env();
+    let competitors = want_competitors();
+
     println!(
-        "{PARTITIONS} partitions, acks=all, idempotent, RF 1, {} broker(s)\n",
-        brokers().len()
+        "{PARTITIONS} partitions, acks=all, idempotent, RF 1, {} broker(s), runtime={}, competitors={}\n",
+        brokers().len(),
+        rt_mode.label(),
+        if competitors { "on" } else { "off" }
     );
 
     if want("decode") {
         decode_cell();
     }
 
+    if want("encode") {
+        encode_cell();
+    }
+
     if want("produce") {
         println!(
-            "produce throughput      barnabas     1-partition      rdkafka      rskafka   vs rsk"
+            "\nproduce throughput       glommio   glommio-1p        tokio     tokio-1p      rdkafka      rskafka  glom/tok"
         );
         let cells = [
             // Small batches first, because that is where an internal accumulator
@@ -1441,172 +1962,336 @@ fn main() {
             },
         ];
         for cell in &cells {
-            let barnabas_topic = topic("k");
-            create_topic(&barnabas_topic);
-            let barnabas = cell.rate(barnabas_produce(&barnabas_topic, cell));
-
-            let rd_topic = topic("r");
-            create_topic(&rd_topic);
-            let rdkafka = cell.rate(rdkafka_produce(&rd_topic, cell));
-
-            // A whole batch on one partition is one Kafka message, and the
-            // broker's default `max.message.bytes` is 1 MiB. `send_keyed`
-            // spreads across eight partitions and stays under it; the
-            // single-partition shapes cannot, so that cell is not run for them
-            // rather than being run and reported as a failure.
             // Kafka's default `max.message.bytes` is just over 1 MiB.
             let fits = cell.batch * cell.value_bytes <= 1_100_000;
 
-            let rskafka = if fits {
-                let rs_topic = topic("s");
-                create_topic(&rs_topic);
-                cell.rate(rskafka_produce(&rs_topic, cell))
+            let glommio = if rt_mode.glommio() {
+                let t = topic("kg");
+                create_topic(&t);
+                Some(cell.rate(barnabas_produce(RuntimeKind::Glommio, &t, cell)))
             } else {
-                f64::NAN
+                None
+            };
+            let glommio_1p = if rt_mode.glommio() && fits {
+                let t = topic("og");
+                create_topic(&t);
+                Some(cell.rate(barnabas_produce_one_partition(
+                    RuntimeKind::Glommio,
+                    &t,
+                    cell,
+                )))
+            } else {
+                None
             };
 
-            // Matched to rskafka's shape, so the small-batch rows compare the
-            // same work rather than one request against three.
-            let one_partition = if fits {
-                let one_topic = topic("o");
-                create_topic(&one_topic);
-                cell.rate(barnabas_produce_one_partition(&one_topic, cell))
+            let tokio = if rt_mode.tokio() {
+                let t = topic("kt");
+                create_topic(&t);
+                Some(cell.rate(barnabas_produce(RuntimeKind::Tokio, &t, cell)))
             } else {
-                f64::NAN
+                None
+            };
+            let tokio_1p = if rt_mode.tokio() && fits {
+                let t = topic("ot");
+                create_topic(&t);
+                Some(cell.rate(barnabas_produce_one_partition(RuntimeKind::Tokio, &t, cell)))
+            } else {
+                None
             };
 
-            // Our best of the two shapes against theirs: reporting the
-            // mismatched one as a loss would be measuring the harness.
-            let ours = if one_partition.is_nan() {
-                barnabas
+            let rdkafka = if competitors {
+                let t = topic("r");
+                create_topic(&t);
+                Some(cell.rate(rdkafka_produce(&t, cell)))
             } else {
-                barnabas.max(one_partition)
+                None
             };
-            let ratio = ours / rskafka;
-            let marker = if ours < rdkafka || (!rskafka.is_nan() && ours < rskafka) {
+
+            let rskafka = if competitors && fits {
+                let t = topic("s");
+                create_topic(&t);
+                Some(cell.rate(rskafka_produce(&t, cell)))
+            } else {
+                None
+            };
+
+            let best_ours = [glommio, glommio_1p, tokio, tokio_1p]
+                .into_iter()
+                .flatten()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let slower = best_ours.is_finite()
+                && (rdkafka.is_some_and(|r| best_ours < r)
+                    || rskafka.is_some_and(|r| best_ours < r));
+            let marker = if slower { "  <-- slower" } else { "" };
+
+            println!(
+                "batch {:>5}, {:>5} B {} {} {} {} {} {}  {}{marker}",
+                cell.batch,
+                cell.value_bytes,
+                fmt_rate(glommio),
+                fmt_rate(glommio_1p),
+                fmt_rate(tokio),
+                fmt_rate(tokio_1p),
+                fmt_rate(rdkafka),
+                fmt_rate(rskafka),
+                fmt_ratio(glommio, tokio),
+            );
+        }
+        println!("  RSS: {} KiB (peak {} KiB)", rss_kib(), peak_rss_kib());
+    }
+
+    if want("latency") {
+        println!("\nproduce latency (1 record, 128 B)       glommio        tokio      rdkafka");
+        let samples = 2_000;
+
+        let mut glommio = if rt_mode.glommio() {
+            let t = topic("klg");
+            create_topic(&t);
+            Some(barnabas_latency(RuntimeKind::Glommio, &t, samples, 128))
+        } else {
+            None
+        };
+
+        let mut tokio = if rt_mode.tokio() {
+            let t = topic("klt");
+            create_topic(&t);
+            Some(barnabas_latency(RuntimeKind::Tokio, &t, samples, 128))
+        } else {
+            None
+        };
+
+        let mut rdkafka = if competitors {
+            let t = topic("rl");
+            create_topic(&t);
+            Some(rdkafka_latency(&t, samples, 128))
+        } else {
+            None
+        };
+
+        for (label, p) in [("p50", 0.50), ("p99", 0.99), ("max", 1.0)] {
+            let g = glommio.as_mut().map(|l| l.percentile(p));
+            let tk = tokio.as_mut().map(|l| l.percentile(p));
+            let r = rdkafka.as_mut().map(|l| l.percentile(p));
+            let best = match (g, tk) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let marker = if best.is_some() && r.is_some() && best > r {
                 "  <-- slower"
             } else {
                 ""
             };
             println!(
-                "batch {:>5}, {:>5} B  {:>12.0} {:>12.0} {:>12.0} {:>12.0}   {:>5.2}x{marker}",
-                cell.batch, cell.value_bytes, barnabas, one_partition, rdkafka, rskafka, ratio
+                "{label:<32} {} {} {}{marker}",
+                fmt_ms(g),
+                fmt_ms(tk),
+                fmt_ms(r),
             );
         }
-    }
-
-    if want("latency") {
-        println!("\nproduce latency (1 record)      barnabas        rdkafka");
-        let samples = 2_000;
-        let barnabas_topic = topic("kl");
-        create_topic(&barnabas_topic);
-        let mut barnabas = barnabas_latency(&barnabas_topic, samples, 128);
-
-        let rd_topic = topic("rl");
-        create_topic(&rd_topic);
-        let mut rdkafka = rdkafka_latency(&rd_topic, samples, 128);
-
-        for (label, p) in [("p50", 0.50), ("p99", 0.99), ("max", 1.0)] {
-            let k = barnabas.percentile(p);
-            let r = rdkafka.percentile(p);
-            let marker = if k > r { "  <-- slower" } else { "" };
-            println!(
-                "{label:<8} {:>18.3} ms {:>12.3} ms{marker}",
-                k.as_secs_f64() * 1e3,
-                r.as_secs_f64() * 1e3
-            );
-        }
-
-        // ── many cores, the shape the design exists for ─────────────────────────
     }
 
     if want("cores") {
         println!(
-            "\nproduce, N cores      barnabas rec/s      per core   scaling   rdkafka rec/s   ratio"
+            "\nproduce, N cores          glommio  glom/core  g-scale        tokio   tok/core  t-scale      rdkafka  glom/tok"
         );
         let cell = Cell {
             batch: 1_000,
             value_bytes: 128,
             records: 400_000,
         };
-        let mut single_core = 0.0;
+        let mut glommio_single = None;
+        let mut tokio_single = None;
         for cores in [1usize, 2, 4, 8] {
-            let topic = topic("mc");
-            create_topic(&topic);
-            let rate = cell.rate(barnabas_produce_many_cores(&topic, cores, &cell));
-            if cores == 1 {
-                single_core = rate;
-            }
+            let glommio = if rt_mode.glommio() {
+                let t = topic("mcg");
+                create_topic(&t);
+                let rate = cell.rate(barnabas_produce_many_cores_glommio(&t, cores, &cell));
+                if cores == 1 {
+                    glommio_single = Some(rate);
+                }
+                Some(rate)
+            } else {
+                None
+            };
 
-            // **The same shape for librdkafka**, so the scaling claim has
-            // something to be a claim against. Without this the row said only
-            // that we scale, not that we scale better than anyone.
-            let rd_topic = unique_topic("mr");
-            create_topic(&rd_topic);
-            let rd_rate = cell.rate(rdkafka_produce_many_clients(&rd_topic, cores, &cell));
+            let tokio = if rt_mode.tokio() {
+                let t = topic("mct");
+                create_topic(&t);
+                let rate = cell.rate(barnabas_produce_many_cores_tokio(&t, cores, &cell));
+                if cores == 1 {
+                    tokio_single = Some(rate);
+                }
+                Some(rate)
+            } else {
+                None
+            };
+
+            let rdkafka = if competitors {
+                let t = unique_topic("mr");
+                create_topic(&t);
+                Some(cell.rate(rdkafka_produce_many_clients(&t, cores, &cell)))
+            } else {
+                None
+            };
 
             println!(
-                "{cores:>2} cores        {:>12.0}  {:>12.0}   {:>6.2}x   {:>12.0}   {:>5.1}x",
-                rate,
-                rate / cores as f64,
-                rate / single_core,
-                rd_rate,
-                rate / rd_rate
+                "{cores:>2} cores             {} {:>10}  {} {} {:>10}  {} {}  {}",
+                fmt_rate(glommio),
+                glommio.map_or_else(|| "-".to_owned(), |r| format!("{:.0}", r / cores as f64)),
+                fmt_ratio(glommio, glommio_single),
+                fmt_rate(tokio),
+                tokio.map_or_else(|| "-".to_owned(), |r| format!("{:.0}", r / cores as f64)),
+                fmt_ratio(tokio, tokio_single),
+                fmt_rate(rdkafka),
+                fmt_ratio(glommio, tokio),
             );
         }
     }
 
     if want("consume") {
-        println!("\nconsume throughput    barnabas rec/s   rdkafka rec/s   rskafka rec/s   vs rsk");
+        println!(
+            "\nconsume throughput (128 B)       glommio        tokio      rdkafka      rskafka  glom/tok"
+        );
         let cell = Cell {
             batch: 1_000,
             value_bytes: 128,
             records: consume_records(),
         };
 
-        let barnabas_topic = topic("kc");
-        create_topic(&barnabas_topic);
-        barnabas_produce(&barnabas_topic, &cell);
-        let barnabas_rate = cell.rate(barnabas_consume(&barnabas_topic, cell.records));
-
-        let rd_topic = topic("rc");
-        create_topic(&rd_topic);
-        rdkafka_produce(&rd_topic, &cell);
-        let rdkafka_rate = cell.rate(rdkafka_consume(&rd_topic, cell.records));
-
-        let pp_topic = topic("pp");
-        create_topic(&pp_topic);
-        barnabas_produce(&pp_topic, &cell);
-        let pp_rate = cell.rate(barnabas_consume_per_partition(&pp_topic, cell.records));
-        println!("      (barnabas, one consumer per partition: {pp_rate:.0} rec/s)");
-
-        let tk_topic = topic("tc");
-        create_topic(&tk_topic);
-        barnabas_produce(&tk_topic, &cell);
-        let tokio_rate = cell.rate(barnabas_consume_tokio(&tk_topic, cell.records));
-        println!("      (barnabas on tokio: {tokio_rate:.0} rec/s)");
-
-        let rs_topic = topic("sc");
-        create_topic(&rs_topic);
-        barnabas_produce(&rs_topic, &cell);
-        let rskafka_rate = cell.rate(rskafka_consume(&rs_topic, cell.records));
-
-        let ratio = barnabas_rate / rskafka_rate;
-        let marker = if barnabas_rate < rdkafka_rate || barnabas_rate < rskafka_rate {
-            "  <-- slower"
+        let seed_rt = if rt_mode.glommio() {
+            RuntimeKind::Glommio
         } else {
-            ""
+            RuntimeKind::Tokio
         };
+
+        // Mode 1: original harness loop (`ConsumerRecords::len()` only, preserves PERF.md baseline).
+        let glommio_len = if rt_mode.glommio() {
+            let t = topic("kcg");
+            create_topic(&t);
+            barnabas_produce(seed_rt, &t, &cell);
+            Some(cell.rate(barnabas_consume(
+                RuntimeKind::Glommio,
+                &t,
+                cell.records,
+                ConsumeMode::BatchLen,
+            )))
+        } else {
+            None
+        };
+        let tokio_len = if rt_mode.tokio() {
+            let t = topic("kct");
+            create_topic(&t);
+            barnabas_produce(seed_rt, &t, &cell);
+            Some(cell.rate(barnabas_consume(
+                RuntimeKind::Tokio,
+                &t,
+                cell.records,
+                ConsumeMode::BatchLen,
+            )))
+        } else {
+            None
+        };
+
+        let rdkafka_rate = if competitors {
+            let t = topic("rc");
+            create_topic(&t);
+            rdkafka_produce(&t, &cell);
+            Some(cell.rate(rdkafka_consume(&t, cell.records)))
+        } else {
+            None
+        };
+        let rskafka_rate = if competitors {
+            let t = topic("sc");
+            create_topic(&t);
+            barnabas_produce(seed_rt, &t, &cell);
+            Some(cell.rate(rskafka_consume(&t, cell.records)))
+        } else {
+            None
+        };
+
         println!(
-            "{:>5} B              {:>12.0}   {:>12.0}   {:>12.0}   {:>5.2}x{marker}",
-            cell.value_bytes, barnabas_rate, rdkafka_rate, rskafka_rate, ratio
+            "batch len (no value read)   {} {} {} {}  {}",
+            fmt_rate(glommio_len),
+            fmt_rate(tokio_len),
+            fmt_rate(rdkafka_rate),
+            fmt_rate(rskafka_rate),
+            fmt_ratio(glommio_len, tokio_len),
         );
 
-        // ── compression ─────────────────────────────────────────────────────────
+        // Mode 2: honest payload read (`group.iter()` + `rec.value()`).
+        let glommio_val = if rt_mode.glommio() {
+            let t = topic("kvg");
+            create_topic(&t);
+            barnabas_produce(seed_rt, &t, &cell);
+            Some(cell.rate(barnabas_consume(
+                RuntimeKind::Glommio,
+                &t,
+                cell.records,
+                ConsumeMode::ReadValues,
+            )))
+        } else {
+            None
+        };
+        let tokio_val = if rt_mode.tokio() {
+            let t = topic("kvt");
+            create_topic(&t);
+            barnabas_produce(seed_rt, &t, &cell);
+            Some(cell.rate(barnabas_consume(
+                RuntimeKind::Tokio,
+                &t,
+                cell.records,
+                ConsumeMode::ReadValues,
+            )))
+        } else {
+            None
+        };
+        println!(
+            "read every value (Bytes)    {} {} {} {}  {}",
+            fmt_rate(glommio_val),
+            fmt_rate(tokio_val),
+            fmt_rate(rdkafka_rate),
+            fmt_rate(rskafka_rate),
+            fmt_ratio(glommio_val, tokio_val),
+        );
+
+        // Diagnostic: one consumer per partition.
+        let glommio_pp = if rt_mode.glommio() {
+            let t = topic("ppg");
+            create_topic(&t);
+            barnabas_produce(seed_rt, &t, &cell);
+            Some(cell.rate(barnabas_consume_per_partition(
+                RuntimeKind::Glommio,
+                &t,
+                cell.records,
+            )))
+        } else {
+            None
+        };
+        let tokio_pp = if rt_mode.tokio() {
+            let t = topic("ppt");
+            create_topic(&t);
+            barnabas_produce(seed_rt, &t, &cell);
+            Some(cell.rate(barnabas_consume_per_partition(
+                RuntimeKind::Tokio,
+                &t,
+                cell.records,
+            )))
+        } else {
+            None
+        };
+        println!(
+            "one consumer per partition  {} {} {} {}  {}",
+            fmt_rate(glommio_pp),
+            fmt_rate(tokio_pp),
+            fmt_rate(None),
+            fmt_rate(None),
+            fmt_ratio(glommio_pp, tokio_pp),
+        );
+        println!("  RSS: {} KiB (peak {} KiB)", rss_kib(), peak_rss_kib());
     }
 
     if want("compression") {
-        println!("\ncompression (1 KiB records)   barnabas rec/s   rdkafka rec/s     ratio");
+        println!("\ncompression (1 KiB mixed)        glommio        tokio      rdkafka  glom/tok");
         let cell = Cell {
             batch: 1_000,
             value_bytes: 1_024,
@@ -1619,77 +2304,206 @@ fn main() {
             (CompressionCodec::Lz4, "lz4"),
             (CompressionCodec::Zstd, "zstd"),
         ] {
-            let barnabas_topic = topic("kz");
-            create_topic(&barnabas_topic);
-            let barnabas = cell.rate(barnabas_produce_compressed(&barnabas_topic, &cell, codec));
+            let glommio = if rt_mode.glommio() {
+                let t = topic("kzg");
+                create_topic(&t);
+                Some(cell.rate(barnabas_produce_compressed(
+                    RuntimeKind::Glommio,
+                    &t,
+                    &cell,
+                    codec,
+                )))
+            } else {
+                None
+            };
 
-            let rd_topic = topic("rz");
-            create_topic(&rd_topic);
-            let rdkafka = cell.rate(rdkafka_produce_compressed(&rd_topic, &cell, name));
+            let tokio = if rt_mode.tokio() {
+                let t = topic("kzt");
+                create_topic(&t);
+                Some(cell.rate(barnabas_produce_compressed(
+                    RuntimeKind::Tokio,
+                    &t,
+                    &cell,
+                    codec,
+                )))
+            } else {
+                None
+            };
 
-            let ratio = barnabas / rdkafka;
-            let marker = if ratio < 1.0 { "  <-- slower" } else { "" };
+            let rdkafka = if competitors {
+                let t = topic("rz");
+                create_topic(&t);
+                Some(cell.rate(rdkafka_produce_compressed(&t, &cell, name)))
+            } else {
+                None
+            };
+
+            let best = match (glommio, tokio) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let marker = if best.is_some() && rdkafka.is_some() && best < rdkafka {
+                "  <-- slower"
+            } else {
+                ""
+            };
             println!(
-                "{name:<10}                {:>12.0}   {:>12.0}   {:>6.2}x{marker}",
-                barnabas, rdkafka, ratio
+                "{name:<27} {} {} {}  {}{marker}",
+                fmt_rate(glommio),
+                fmt_rate(tokio),
+                fmt_rate(rdkafka),
+                fmt_ratio(glommio, tokio),
             );
         }
-
-        // ── end-to-end latency ──────────────────────────────────────────────────
     }
 
     if want("e2e") {
-        println!("\nend-to-end latency (produce to consume)");
-        println!("           barnabas   no prefetch       rdkafka");
+        println!("\nend-to-end latency (produce to consume, 128 B)");
+        println!("             glommio   glom(nopf)        tokio    tok(nopf)      rdkafka");
         let samples = 500;
-        let barnabas_topic = topic("ke");
-        create_topic(&barnabas_topic);
-        let mut barnabas = barnabas_end_to_end(&barnabas_topic, samples, 128, true);
 
-        // The same measurement with prefetch off. Running both in one process
-        // is the only honest way to say what it bought: the cluster moves
-        // enough between runs to swamp the difference otherwise.
-        let plain_topic = topic("kn");
-        create_topic(&plain_topic);
-        let mut no_prefetch = barnabas_end_to_end(&plain_topic, samples, 128, false);
+        let mut glommio = if rt_mode.glommio() {
+            let t = topic("keg");
+            create_topic(&t);
+            Some(barnabas_end_to_end(
+                RuntimeKind::Glommio,
+                &t,
+                samples,
+                128,
+                true,
+            ))
+        } else {
+            None
+        };
+        let mut glommio_nopf = if rt_mode.glommio() {
+            let t = topic("kng");
+            create_topic(&t);
+            Some(barnabas_end_to_end(
+                RuntimeKind::Glommio,
+                &t,
+                samples,
+                128,
+                false,
+            ))
+        } else {
+            None
+        };
 
-        let rd_topic = topic("re");
-        create_topic(&rd_topic);
-        let mut rdkafka = rdkafka_end_to_end(&rd_topic, samples, 128);
+        let mut tokio = if rt_mode.tokio() {
+            let t = topic("ket");
+            create_topic(&t);
+            Some(barnabas_end_to_end(
+                RuntimeKind::Tokio,
+                &t,
+                samples,
+                128,
+                true,
+            ))
+        } else {
+            None
+        };
+        let mut tokio_nopf = if rt_mode.tokio() {
+            let t = topic("knt");
+            create_topic(&t);
+            Some(barnabas_end_to_end(
+                RuntimeKind::Tokio,
+                &t,
+                samples,
+                128,
+                false,
+            ))
+        } else {
+            None
+        };
+
+        let mut rdkafka = if competitors {
+            let t = topic("re");
+            create_topic(&t);
+            Some(rdkafka_end_to_end(&t, samples, 128))
+        } else {
+            None
+        };
 
         for (label, p) in [("p50", 0.50), ("p99", 0.99), ("max", 1.0)] {
-            let k = barnabas.percentile(p);
-            let n = no_prefetch.percentile(p);
-            let r = rdkafka.percentile(p);
-            let marker = if k > r { "  <-- slower" } else { "" };
+            let g = glommio.as_mut().map(|l| l.percentile(p));
+            let gn = glommio_nopf.as_mut().map(|l| l.percentile(p));
+            let tk = tokio.as_mut().map(|l| l.percentile(p));
+            let tkn = tokio_nopf.as_mut().map(|l| l.percentile(p));
+            let r = rdkafka.as_mut().map(|l| l.percentile(p));
+            let best = match (g, tk) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let marker = if best.is_some() && r.is_some() && best > r {
+                "  <-- slower"
+            } else {
+                ""
+            };
             println!(
-                "{label:<6} {:>9.3} ms {:>10.3} ms {:>10.3} ms{marker}",
-                k.as_secs_f64() * 1e3,
-                n.as_secs_f64() * 1e3,
-                r.as_secs_f64() * 1e3
+                "{label:<8} {} {} {} {} {}{marker}",
+                fmt_ms(g),
+                fmt_ms(gn),
+                fmt_ms(tk),
+                fmt_ms(tkn),
+                fmt_ms(r),
             );
         }
-
-        // ── pipelining ──────────────────────────────────────────────────────────
     }
 
     if want("pipeline") {
-        println!("\nin-flight per connection            rec/s      vs 1 in flight");
-        // **One record per enqueue**, deeply queued. This is the analogue of a
-        // Java producer with batching on and no linger: the caller hands over
-        // records one at a time and the client decides what travels together.
-        // Comparing that against our *synchronous* one-record `send` would be
-        // comparing a queue with a round trip.
+        println!(
+            "\nin-flight per connection         glommio   g-vs1        tokio   t-vs1  glom/tok"
+        );
+        // **One record per enqueue**, deeply queued.
         let one = Cell {
             batch: 1,
             value_bytes: 128,
             records: 200_000,
         };
+        let mut g_one_base = None;
+        let mut t_one_base = None;
         for window in [1usize, 100, 1_000] {
-            let topic = topic("p1");
-            create_topic(&topic);
-            let rate = one.rate(barnabas_produce_pipelined(&topic, &one, window));
-            println!("1 record/enqueue, window {window:>5}   {rate:>12.0}");
+            let glommio = if rt_mode.glommio() {
+                let t = topic("p1g");
+                create_topic(&t);
+                let rate = one.rate(barnabas_produce_pipelined(
+                    RuntimeKind::Glommio,
+                    &t,
+                    &one,
+                    window,
+                ));
+                if window == 1 {
+                    g_one_base = Some(rate);
+                }
+                Some(rate)
+            } else {
+                None
+            };
+            let tokio = if rt_mode.tokio() {
+                let t = topic("p1t");
+                create_topic(&t);
+                let rate = one.rate(barnabas_produce_pipelined(
+                    RuntimeKind::Tokio,
+                    &t,
+                    &one,
+                    window,
+                ));
+                if window == 1 {
+                    t_one_base = Some(rate);
+                }
+                Some(rate)
+            } else {
+                None
+            };
+            println!(
+                "1 rec/enqueue, win {:>5}    {} {} {} {}  {}",
+                window,
+                fmt_rate(glommio),
+                fmt_ratio(glommio, g_one_base),
+                fmt_rate(tokio),
+                fmt_ratio(tokio, t_one_base),
+                fmt_ratio(glommio, tokio),
+            );
         }
 
         let cell = Cell {
@@ -1697,47 +2511,134 @@ fn main() {
             value_bytes: 128,
             records: 200_000,
         };
-        let mut single = 0.0;
+        let mut g_single = None;
+        let mut t_single = None;
         for in_flight in [1usize, 2, 5, 10] {
-            let topic = topic("pl");
-            create_topic(&topic);
-            let rate = cell.rate(barnabas_produce_pipelined(&topic, &cell, in_flight));
-            if in_flight == 1 {
-                single = rate;
-            }
+            let glommio = if rt_mode.glommio() {
+                let t = topic("plg");
+                create_topic(&t);
+                let rate = cell.rate(barnabas_produce_pipelined(
+                    RuntimeKind::Glommio,
+                    &t,
+                    &cell,
+                    in_flight,
+                ));
+                if in_flight == 1 {
+                    g_single = Some(rate);
+                }
+                Some(rate)
+            } else {
+                None
+            };
+            let tokio = if rt_mode.tokio() {
+                let t = topic("plt");
+                create_topic(&t);
+                let rate = cell.rate(barnabas_produce_pipelined(
+                    RuntimeKind::Tokio,
+                    &t,
+                    &cell,
+                    in_flight,
+                ));
+                if in_flight == 1 {
+                    t_single = Some(rate);
+                }
+                Some(rate)
+            } else {
+                None
+            };
             println!(
-                "{in_flight:>2} in flight                 {:>12.0}   {:>12.2}x",
-                rate,
-                rate / single
+                "batch 100, {:>2} in flight     {} {} {} {}  {}",
+                in_flight,
+                fmt_rate(glommio),
+                fmt_ratio(glommio, g_single),
+                fmt_rate(tokio),
+                fmt_ratio(tokio, t_single),
+                fmt_ratio(glommio, tokio),
             );
         }
-
-        // ── fetch sessions ──────────────────────────────────────────────────────
     }
 
     if want("idle") {
-        println!("\nidle partitions (64, none busy)     polls/s   vs full fetch");
+        println!(
+            "\nidle partitions (64, none busy)  glommio   g-vsF        tokio   t-vsF  glom/tok"
+        );
         let idle_topic = topic("idle");
         create_topic_with(&idle_topic, 64);
         let polls = 2_000;
-        let full = polls as f64 / barnabas_idle_polls(&idle_topic, 64, polls, false).as_secs_f64();
-        let incremental =
-            polls as f64 / barnabas_idle_polls(&idle_topic, 64, polls, true).as_secs_f64();
-        println!("full fetch                    {full:>12.0}          1.00x");
+
+        let g_full = if rt_mode.glommio() {
+            Some(
+                polls as f64
+                    / barnabas_idle_polls(RuntimeKind::Glommio, &idle_topic, 64, polls, false)
+                        .as_secs_f64(),
+            )
+        } else {
+            None
+        };
+        let g_inc = if rt_mode.glommio() {
+            Some(
+                polls as f64
+                    / barnabas_idle_polls(RuntimeKind::Glommio, &idle_topic, 64, polls, true)
+                        .as_secs_f64(),
+            )
+        } else {
+            None
+        };
+
+        let t_full = if rt_mode.tokio() {
+            Some(
+                polls as f64
+                    / barnabas_idle_polls(RuntimeKind::Tokio, &idle_topic, 64, polls, false)
+                        .as_secs_f64(),
+            )
+        } else {
+            None
+        };
+        let t_inc = if rt_mode.tokio() {
+            Some(
+                polls as f64
+                    / barnabas_idle_polls(RuntimeKind::Tokio, &idle_topic, 64, polls, true)
+                        .as_secs_f64(),
+            )
+        } else {
+            None
+        };
+
         println!(
-            "incremental (KIP-227)         {incremental:>12.0}   {:>12.2}x",
-            incremental / full
+            "full fetch                  {} {} {} {}  {}",
+            fmt_rate(g_full),
+            fmt_ratio(g_full, g_full),
+            fmt_rate(t_full),
+            fmt_ratio(t_full, t_full),
+            fmt_ratio(g_full, t_full),
+        );
+        println!(
+            "incremental (KIP-227)       {} {} {} {}  {}",
+            fmt_rate(g_inc),
+            fmt_ratio(g_inc, g_full),
+            fmt_rate(t_inc),
+            fmt_ratio(t_inc, t_full),
+            fmt_ratio(g_inc, t_inc),
         );
     }
 
     // ── soak ────────────────────────────────────────────────────────────────
-    if let Some(seconds) = std::env::var("BARNABAS_SOAK_SECONDS")
+    let soak_seconds = std::env::var("BARNABAS_SOAK_SECONDS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-    {
+        .or_else(|| explicitly_requested("soak").then_some(30));
+
+    if let Some(seconds) = soak_seconds {
         println!("\nsustained produce ({seconds}s)");
-        let soak_topic = topic("soak");
-        create_topic(&soak_topic);
-        barnabas_soak(&soak_topic, seconds);
+        if rt_mode.glommio() {
+            let soak_topic = topic("soakg");
+            create_topic(&soak_topic);
+            barnabas_soak(RuntimeKind::Glommio, &soak_topic, seconds);
+        }
+        if rt_mode.tokio() {
+            let soak_topic = topic("soakt");
+            create_topic(&soak_topic);
+            barnabas_soak(RuntimeKind::Tokio, &soak_topic, seconds);
+        }
     }
 }
