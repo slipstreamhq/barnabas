@@ -34,8 +34,8 @@
 (*        the producer epoch (KIP-360) after `EndTxn(false)`.               *)
 (*   5. Initial empty `ProducerStateEntry` gate (`clientEstablished` /      *)
 (*      `brokerHasState`, #49): real Apache Kafka 3.9+ accepts ANY initial  *)
-(*      `baseSequence` when `ProducerStateEntry` is empty (`~brokerHasState`*).
-(*      If a client pipelines `w >= 2` batches onto an unestablished        *)
+(*      `baseSequence` when `ProducerStateEntry` is empty (`~brokerHasState`*)
+(*      ). If a client pipelines `w >= 2` batches onto an unestablished     *)
 (*      partition and batch 1 fails (`UNKNOWN_TOPIC_OR_PARTITION` /         *)
 (*      `NOT_LEADER_OR_FOLLOWER`), trailing batch 2 arrives after the       *)
 (*      partition loads and is durably appended out of order! Gating        *)
