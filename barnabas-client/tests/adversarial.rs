@@ -2432,3 +2432,151 @@ fn retry_non_append_error_after_prior_transport_drop_recovers_without_false_fenc
     let j = journal();
     assert_eq!(j.produced, vec![(0, 0, 1), (0, 1, 1), (0, 2, 1)]);
 }
+
+/// Regression test (#62/#63): under KRaft follower metadata propagation lag,
+/// a follower transaction coordinator can return `UNKNOWN_TOPIC_OR_PARTITION`
+/// (3) to `AddPartitionsToTxn` on a freshly created topic. The producer must
+/// retry with backoff and succeed without fencing.
+#[test]
+fn add_partitions_to_txn_retries_unknown_topic_under_kraft_lag_without_fencing() {
+    start(vec![Fault {
+        api: ApiKey::AddPartitionsToTxn,
+        code: 3, // UNKNOWN_TOPIC_OR_PARTITION
+        times: 2,
+        after: 0,
+    }]);
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        producer
+            .send("t", 0, &records(1))
+            .await
+            .expect("AddPartitionsToTxn code 3 must retry and succeed");
+        assert_eq!(producer.state(), barnabas_core::TxnState::InTransaction);
+        producer.commit_transaction().await.expect("commit");
+        assert_eq!(producer.state(), barnabas_core::TxnState::Ready);
+    });
+
+    let j = journal();
+    assert_eq!(j.count(ApiKey::AddPartitionsToTxn), 3);
+    assert!(j.sleeps >= 2, "expected backoff sleeps, got {}", j.sleeps);
+    assert_eq!(j.produced, vec![(0, 0, 1)]);
+}
+
+/// Regression test (#62/#63): `TxnOffsetCommit` hitting transient
+/// `UNKNOWN_TOPIC_OR_PARTITION` (3) on a lagging follower group coordinator
+/// must retry with backoff without fencing the producer.
+#[test]
+fn txn_offset_commit_retries_unknown_topic_under_kraft_lag_without_fencing() {
+    start(vec![Fault {
+        api: ApiKey::TxnOffsetCommit,
+        code: 3, // UNKNOWN_TOPIC_OR_PARTITION
+        times: 2,
+        after: 0,
+    }]);
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-c",
+            barnabas_core::IsolationLevel::ReadCommitted,
+        )
+        .await
+        .expect("consumer");
+        sim::push_join(0, 1, "m-1", "other");
+        sim::push_sync(0, vec![0]);
+        consumer
+            .subscribe(
+                "g1",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::RangeAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe");
+        let _ = consumer.heartbeat().await.expect("settle group");
+        let meta = consumer.group_metadata().expect("stable group metadata");
+
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        let mut offsets = std::collections::BTreeMap::new();
+        offsets.insert(barnabas_core::group::TopicPartition::new("t", 0), 5);
+        producer
+            .send_offsets_to_transaction(&offsets, &meta)
+            .await
+            .expect("TxnOffsetCommit code 3 must retry and succeed");
+        assert_eq!(producer.state(), barnabas_core::TxnState::InTransaction);
+        producer.commit_transaction().await.expect("commit");
+        assert_eq!(producer.state(), barnabas_core::TxnState::Ready);
+    });
+
+    let j = journal();
+    assert_eq!(j.count(ApiKey::TxnOffsetCommit), 3);
+    assert!(j.sleeps >= 2, "expected backoff sleeps, got {}", j.sleeps);
+}
+
+/// Regression test (#62/#63): when a freshly elected group leader runs
+/// `assign_and_sync` and the queried follower broker lags KRaft metadata
+/// propagation (returning topic error 3 / `UNKNOWN_TOPIC_OR_PARTITION` twice),
+/// `assign_and_sync` must retry with backoff and complete `SyncGroup` cleanly.
+#[test]
+fn group_leader_assign_and_sync_retries_transient_metadata_error_3() {
+    start(vec![Fault {
+        api: ApiKey::Metadata,
+        code: 3, // UNKNOWN_TOPIC_OR_PARTITION
+        times: 2,
+        after: 0,
+    }]);
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-leader",
+            barnabas_core::IsolationLevel::ReadCommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+
+        // Elect this member as group leader (`member_id == leader_id`), so
+        // `ClassicProtocol::advance` drives `assign_and_sync` -> `Metadata` ->
+        // `SyncGroup` (which echoes the leader's computed 4-partition plan).
+        sim::push_join(0, 1, "m-1", "m-1");
+        consumer
+            .subscribe(
+                "g-leader",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::RangeAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe");
+
+        assert!(
+            consumer
+                .heartbeat()
+                .await
+                .expect("leader assign_and_sync must retry metadata error 3 and settle"),
+            "initial leader assignment must report assignment changed"
+        );
+        for p in 0..4 {
+            assert_eq!(
+                consumer.position_of("t", p),
+                Some(0),
+                "leader must be assigned partition {p}"
+            );
+        }
+    });
+
+    let j = journal();
+    assert_eq!(
+        j.count(ApiKey::Metadata),
+        3,
+        "expected 2 failed + 1 successful Metadata calls during assign_and_sync"
+    );
+    assert_eq!(j.count(ApiKey::SyncGroup), 1);
+    assert!(j.sleeps >= 2, "expected backoff sleeps, got {}", j.sleeps);
+}

@@ -424,6 +424,7 @@ impl<T: Transport> Producer<T> {
         F: Fn(&Resp) -> i16,
     {
         self.cleanup_cancelled_window();
+        let mut last_code = ErrorCode::COORDINATOR_NOT_AVAILABLE;
         for attempt in 0..MAX_RETRIES {
             let addr = self.coordinator_addr().await?;
             let resp: Resp = if addr.is_empty() {
@@ -436,13 +437,24 @@ impl<T: Transport> Producer<T> {
             if code.is_ok() {
                 return Ok(resp);
             }
+            last_code = code;
             match code.disposition() {
-                Disposition::Retry => Self::backoff(attempt).await,
+                Disposition::Retry | Disposition::RefreshMetadata => {
+                    // Under KRaft, a follower transaction coordinator can lag
+                    // the controller by a few ms on a freshly created topic and
+                    // answer `UNKNOWN_TOPIC_OR_PARTITION` / `NOT_LEADER_OR_FOLLOWER`
+                    // to `AddPartitionsToTxn`; retry with backoff without fencing.
+                    if attempt + 1 < MAX_RETRIES {
+                        Self::backoff(attempt).await;
+                    }
+                }
                 Disposition::FindCoordinator => {
                     // Forget it and ask again: the coordinator moved, and
                     // retrying this broker would spin forever.
                     self.coordinator = None;
-                    Self::backoff(attempt).await;
+                    if attempt + 1 < MAX_RETRIES {
+                        Self::backoff(attempt).await;
+                    }
                 }
                 Disposition::Fatal => {
                     self.state.fence();
@@ -452,7 +464,7 @@ impl<T: Transport> Producer<T> {
                         disposition: Disposition::Fatal,
                     });
                 }
-                Disposition::RefreshMetadata | Disposition::Ok => {
+                Disposition::Ok => {
                     return Err(Error::Broker {
                         op,
                         code: code.0,
@@ -463,8 +475,8 @@ impl<T: Transport> Producer<T> {
         }
         Err(Error::Broker {
             op,
-            code: ErrorCode::COORDINATOR_NOT_AVAILABLE.0,
-            disposition: Disposition::Retry,
+            code: last_code.0,
+            disposition: last_code.disposition(),
         })
     }
 
@@ -785,6 +797,7 @@ impl<T: Transport> Producer<T> {
     ) -> Result<()> {
         self.cleanup_cancelled_window();
         let mut addr: Option<String> = None;
+        let mut last_code = ErrorCode::COORDINATOR_NOT_AVAILABLE;
         for attempt in 0..MAX_RETRIES {
             let at = match addr.clone() {
                 Some(a) => a,
@@ -802,7 +815,10 @@ impl<T: Transport> Producer<T> {
                             code.disposition(),
                             Disposition::Retry | Disposition::FindCoordinator
                         ) {
-                            Self::backoff(attempt).await;
+                            last_code = code;
+                            if attempt + 1 < MAX_RETRIES {
+                                Self::backoff(attempt).await;
+                            }
                             continue;
                         }
                         return Err(Error::Broker {
@@ -838,11 +854,20 @@ impl<T: Transport> Producer<T> {
             if code.is_ok() {
                 return Ok(());
             }
+            last_code = code;
             match code.disposition() {
-                Disposition::Retry => Self::backoff(attempt).await,
+                Disposition::Retry | Disposition::RefreshMetadata => {
+                    // A follower group coordinator can briefly lag KRaft
+                    // metadata on a freshly created topic; retry without fencing.
+                    if attempt + 1 < MAX_RETRIES {
+                        Self::backoff(attempt).await;
+                    }
+                }
                 Disposition::FindCoordinator => {
                     addr = None;
-                    Self::backoff(attempt).await;
+                    if attempt + 1 < MAX_RETRIES {
+                        Self::backoff(attempt).await;
+                    }
                 }
                 Disposition::Fatal => {
                     // Only producer-level fencing errors make the producer
@@ -858,7 +883,7 @@ impl<T: Transport> Producer<T> {
                         disposition: Disposition::Fatal,
                     });
                 }
-                Disposition::RefreshMetadata | Disposition::Ok => {
+                Disposition::Ok => {
                     return Err(Error::Broker {
                         op: "TxnOffsetCommit",
                         code: code.0,
@@ -869,8 +894,8 @@ impl<T: Transport> Producer<T> {
         }
         Err(Error::Broker {
             op: "TxnOffsetCommit",
-            code: ErrorCode::COORDINATOR_NOT_AVAILABLE.0,
-            disposition: Disposition::Retry,
+            code: last_code.0,
+            disposition: last_code.disposition(),
         })
     }
 
