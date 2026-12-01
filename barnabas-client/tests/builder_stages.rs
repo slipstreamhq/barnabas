@@ -29,7 +29,7 @@ impl Transport for Nothing {
 /// the last. If this compiles, an editor offers the same sequence.
 #[test]
 fn the_stages_chain_in_order() {
-    let ready = Consumer::builder(Nothing)
+    let ready = Consumer::<Nothing>::builder(Nothing)
         .bootstrap(["localhost:9092"])
         .client_id("my-app")
         .assign("events", 0, StartOffset::Earliest)
@@ -43,6 +43,53 @@ fn the_stages_chain_in_order() {
         .transactional_id("sink-0")
         .max_in_flight(3);
     let _ = ready;
+}
+
+/// Compile-time proof that parameterizing `Consumer<T, L, A>` / `ClassicProtocol<A>`
+/// lets a `Send` transport binding (like `barnabas-tokio`) produce `Send`
+/// consumers, builders, and futures without placing any `Send` bound in
+/// `barnabas-client`.
+#[test]
+fn send_parameterized_consumer_and_futures_are_send() {
+    type SendConsumer = Consumer<
+        Nothing,
+        dyn barnabas_client::RebalanceListener + Send,
+        dyn barnabas_core::group::Assignor + Send,
+    >;
+    type SendProtocol =
+        barnabas_client::ClassicProtocol<dyn barnabas_core::group::Assignor + Send>;
+
+    fn assert_send<T: Send>(_: &T) {}
+    fn assert_future_send<F: std::future::Future + Send>(_: F) {}
+
+    let builder = SendConsumer::builder(Nothing)
+        .bootstrap(["localhost:9092"])
+        .client_id("send-check");
+    assert_send(&builder);
+    assert_future_send(builder.build());
+
+    let proto = SendProtocol::with_assignor(
+        "g",
+        vec!["t".to_owned()],
+        Box::new(barnabas_core::RangeAssignor),
+    );
+    assert_send(&proto);
+
+    fn check_methods(c: &mut SendConsumer) {
+        assert_send(c);
+        assert_future_send(c.poll());
+        assert_future_send(c.assign("t", 0, 0));
+        assert_future_send(c.subscribe(
+            "g",
+            vec!["t".to_owned()],
+            Box::new(barnabas_core::RangeAssignor),
+            0,
+        ));
+        assert_future_send(c.commit());
+        assert_future_send(c.heartbeat());
+        assert_future_send(c.unsubscribe());
+    }
+    let _ = check_methods;
 }
 
 /// `StartOffset` is an enum, so a stored offset cannot be confused with the

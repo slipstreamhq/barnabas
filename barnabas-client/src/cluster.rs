@@ -32,7 +32,7 @@ use kafka_protocol::messages::{
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 
-use crate::sasl::{plain_message, Credentials, SaslMechanism, ScramExchange};
+use crate::sasl::{base64_encode, try_plain_message, Credentials, SaslMechanism, ScramExchange};
 use crate::timeout::with_timeout;
 use crate::{check, Error, Result, Transport};
 
@@ -74,6 +74,14 @@ impl<T: Transport> Broker<T> {
         client_id: &str,
         credentials: Option<&Credentials>,
     ) -> Result<Self> {
+        // Refuse `SASL/PLAIN` over an unencrypted transport before opening a socket.
+        if let Some(creds) = credentials {
+            if creds.mechanism.requires_encryption() && !transport.is_encrypted() {
+                return Err(Error::Sasl(
+                    "SASL/PLAIN requires an encrypted (TLS) transport".to_owned(),
+                ));
+            }
+        }
         let stream = transport
             .connect(addr)
             .await
@@ -137,10 +145,12 @@ impl<T: Transport> Broker<T> {
 
         match credentials.mechanism {
             SaslMechanism::Plain => {
-                self.sasl_exchange(plain_message(credentials)).await?;
+                let msg =
+                    try_plain_message(credentials).map_err(|e| Error::Sasl(e.to_string()))?;
+                self.sasl_exchange(msg).await?;
             }
             SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512 => {
-                let nonce = self.scram_nonce();
+                let nonce = Self::scram_nonce()?;
                 let (mut exchange, client_first) = ScramExchange::start(credentials, &nonce);
                 let server_first = self.sasl_exchange(client_first).await?;
                 let client_final = exchange
@@ -170,22 +180,13 @@ impl<T: Transport> Broker<T> {
         Ok(resp.auth_bytes)
     }
 
-    /// A nonce for SCRAM: unique per exchange, and unpredictable enough that a
-    /// replayed server-first cannot be matched to a future exchange.
-    ///
-    /// Built from the address of a stack local and a counter rather than a
-    /// `rand` dependency — SCRAM needs the client nonce to be *fresh*, not
-    /// cryptographically random, since the security rests on the shared secret.
-    fn scram_nonce(&self) -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let local = 0u8;
-        let entropy = std::ptr::addr_of!(local) as usize;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        format!("{counter:x}{entropy:x}{nanos:x}")
+    /// A cryptographically random SCRAM client nonce (192 bits of OS CSPRNG
+    /// entropy, base64-encoded — RFC 5802 §5.1).
+    fn scram_nonce() -> Result<String> {
+        let mut raw = [0u8; 24];
+        getrandom::fill(&mut raw)
+            .map_err(|e| Error::Sasl(format!("OS CSPRNG failed for SCRAM nonce: {e}")))?;
+        Ok(base64_encode(&raw))
     }
 
     /// Send one request and read its response.
@@ -345,6 +346,22 @@ impl<T: Transport> Cluster<T> {
     /// # Errors
     /// If no bootstrap address answers.
     pub async fn connect(transport: T, bootstrap: &[String], client_id: &str) -> Result<Self> {
+        Self::connect_with_credentials(transport, bootstrap, client_id, None).await
+    }
+
+    /// Connect to the first reachable bootstrap address, authenticating the
+    /// bootstrap connection (and every subsequent broker connection) with
+    /// `credentials`.
+    ///
+    /// # Errors
+    /// If no bootstrap address answers, or SASL authentication fails (including
+    /// attempting `SASL/PLAIN` over an unencrypted transport).
+    pub async fn connect_with_credentials(
+        transport: T,
+        bootstrap: &[String],
+        client_id: &str,
+        credentials: Option<Credentials>,
+    ) -> Result<Self> {
         let mut me = Self {
             transport,
             client_id: client_id.to_owned(),
@@ -353,13 +370,13 @@ impl<T: Transport> Cluster<T> {
             coordinator_conns: HashMap::new(),
             metadata: Metadata::new(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            credentials: None,
+            credentials,
             allow_auto_topic_creation: true,
             refreshed_at: HashMap::new(),
             metadata_max_age: Duration::from_secs(300),
         };
-        // Touch one bootstrap address so a bad configuration fails here rather
-        // than at the first fetch.
+        // Touch one bootstrap address so a bad configuration or bad credentials
+        // fail here rather than at the first request.
         me.any_broker().await?;
         Ok(me)
     }
@@ -896,5 +913,42 @@ impl<T: Transport> Cluster<T> {
     #[must_use]
     pub fn connection_count(&self) -> usize {
         self.conns.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    struct DummyTransport;
+    impl Transport for DummyTransport {
+        type Stream = ();
+        async fn connect(&self, _addr: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn read(_stream: &mut (), _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+        async fn write_all(_stream: &mut (), _buf: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn sleep(_dur: Duration) {}
+    }
+
+    /// Regression test (#14): SCRAM client nonces use 192 bits (24 bytes -> 32
+    /// base64 chars) from the OS CSPRNG and never repeat across calls.
+    #[test]
+    fn scram_nonce_is_192_bits_and_unique() {
+        let mut seen = HashSet::new();
+        for _ in 0..16 {
+            let nonce = Broker::<DummyTransport>::scram_nonce().expect("os csprng");
+            assert_eq!(nonce.len(), 32);
+            assert!(
+                nonce.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'),
+                "unexpected char in base64 nonce: {nonce}"
+            );
+            assert!(seen.insert(nonce), "CSPRNG nonce collided");
+        }
     }
 }

@@ -94,8 +94,23 @@ impl<T: Transport> Admin<T> {
     /// # Errors
     /// If no bootstrap address answers.
     pub async fn connect(transport: T, bootstrap: &[String], client_id: &str) -> Result<Self> {
+        Self::connect_with_credentials(transport, bootstrap, client_id, None).await
+    }
+
+    /// Connect to the cluster, authenticating bootstrap and subsequent broker
+    /// connections with `credentials`.
+    ///
+    /// # Errors
+    /// If no bootstrap address answers or authentication fails.
+    pub async fn connect_with_credentials(
+        transport: T,
+        bootstrap: &[String],
+        client_id: &str,
+        credentials: Option<crate::Credentials>,
+    ) -> Result<Self> {
         Ok(Self {
-            cluster: Cluster::connect(transport, bootstrap, client_id).await?,
+            cluster: Cluster::connect_with_credentials(transport, bootstrap, client_id, credentials)
+                .await?,
             timeout_ms: 30_000,
         })
     }

@@ -82,6 +82,14 @@ pub trait Transport: 'static {
 
     /// Sleep, for retry backoff.
     fn sleep(dur: Duration) -> impl Future<Output = ()>;
+
+    /// Whether this transport encrypts wire traffic (e.g. TLS).
+    ///
+    /// Defaults to `false`. Plaintext transports refuse `SASL/PLAIN`
+    /// credentials because `PLAIN` transmits the password in the clear.
+    fn is_encrypted(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

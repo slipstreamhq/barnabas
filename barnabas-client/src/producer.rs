@@ -175,8 +175,26 @@ impl<T: Transport> Producer<T> {
         client_id: &str,
         transactional_id: &str,
     ) -> Result<Self> {
+        Self::transactional_with_credentials(transport, bootstrap, client_id, transactional_id, None)
+            .await
+    }
+
+    /// As [`Self::transactional`], authenticating bootstrap and subsequent
+    /// broker connections with `credentials`.
+    ///
+    /// # Errors
+    /// If no broker answers, authentication fails, or the coordinator never
+    /// becomes available.
+    pub async fn transactional_with_credentials(
+        transport: T,
+        bootstrap: &[String],
+        client_id: &str,
+        transactional_id: &str,
+        credentials: Option<crate::Credentials>,
+    ) -> Result<Self> {
         let mut me = Self {
-            cluster: Cluster::connect(transport, bootstrap, client_id).await?,
+            cluster: Cluster::connect_with_credentials(transport, bootstrap, client_id, credentials)
+                .await?,
             state: ProducerState::transactional(),
             transactional_id: Some(transactional_id.to_owned()),
             coordinator: None,
@@ -201,8 +219,23 @@ impl<T: Transport> Producer<T> {
     /// # Errors
     /// If no broker answers.
     pub async fn idempotent(transport: T, bootstrap: &[String], client_id: &str) -> Result<Self> {
+        Self::idempotent_with_credentials(transport, bootstrap, client_id, None).await
+    }
+
+    /// As [`Self::idempotent`], authenticating bootstrap and subsequent broker
+    /// connections with `credentials`.
+    ///
+    /// # Errors
+    /// If no broker answers or authentication fails.
+    pub async fn idempotent_with_credentials(
+        transport: T,
+        bootstrap: &[String],
+        client_id: &str,
+        credentials: Option<crate::Credentials>,
+    ) -> Result<Self> {
         let mut me = Self {
-            cluster: Cluster::connect(transport, bootstrap, client_id).await?,
+            cluster: Cluster::connect_with_credentials(transport, bootstrap, client_id, credentials)
+                .await?,
             state: ProducerState::idempotent(),
             transactional_id: None,
             coordinator: None,

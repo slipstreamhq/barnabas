@@ -192,9 +192,13 @@ pub enum Membership {
 }
 
 /// The classic protocol: `JoinGroup`, `SyncGroup`, `Heartbeat`.
-pub struct ClassicProtocol {
+///
+/// Parameterized by `A` (defaulting to `dyn Assignor`) so a `Send` binding
+/// (`barnabas-tokio`) can instantiate `ClassicProtocol<dyn Assignor + Send>`
+/// without imposing `Send` on `!Send` bindings (`barnabas-glommio`).
+pub struct ClassicProtocol<A: ?Sized + Assignor = dyn Assignor> {
     member: GroupMember,
-    assignor: Box<dyn Assignor>,
+    assignor: Box<A>,
     coordinator: Option<String>,
     session_timeout_ms: i32,
     rebalance_timeout_ms: i32,
@@ -206,12 +210,26 @@ pub struct ClassicProtocol {
     ever_assigned: bool,
 }
 
-impl ClassicProtocol {
+impl ClassicProtocol<dyn Assignor> {
+    /// Create a classic group protocol with a boxed [`Assignor`] trait object.
     #[must_use]
     pub fn new(
         group_id: impl Into<String>,
         topics: Vec<String>,
         assignor: Box<dyn Assignor>,
+    ) -> Self {
+        Self::with_assignor(group_id, topics, assignor)
+    }
+}
+
+impl<A: ?Sized + Assignor> ClassicProtocol<A> {
+    /// Create a classic group protocol parameterized by assignor trait object
+    /// `A` (for example `dyn Assignor + Send`).
+    #[must_use]
+    pub fn with_assignor(
+        group_id: impl Into<String>,
+        topics: Vec<String>,
+        assignor: Box<A>,
     ) -> Self {
         // **The assignor decides the protocol**, because they are the same
         // choice: `cooperative-sticky` is a name the group agrees on *and* a
@@ -484,7 +502,7 @@ impl ClassicProtocol {
     }
 }
 
-impl<T: Transport> GroupProtocol<T> for ClassicProtocol {
+impl<T: Transport, A: ?Sized + Assignor> GroupProtocol<T> for ClassicProtocol<A> {
     async fn advance(&mut self, cluster: &mut Cluster<T>) -> Result<Membership> {
         let step = self.member.step();
         let outcome = match step {
@@ -580,7 +598,7 @@ impl<T: Transport> GroupProtocol<T> for ClassicProtocol {
     }
 }
 
-impl ClassicProtocol {
+impl<A: ?Sized + Assignor> ClassicProtocol<A> {
     async fn commit_offsets<T: Transport>(
         &mut self,
         cluster: &mut Cluster<T>,

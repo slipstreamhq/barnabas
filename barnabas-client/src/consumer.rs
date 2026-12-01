@@ -225,12 +225,19 @@ impl RecordRef<'_> {
     }
 }
 
-/// An assign-only consumer over any number of partitions.
+/// An assign-only or group consumer over any number of partitions.
 ///
-/// Assignment is the caller's: no group protocol, no rebalance, no offset
-/// commit. Where the positions live is also the caller's problem, which is what
-/// makes this usable from a system that checkpoints offsets itself.
-pub struct Consumer<T: Transport> {
+/// Parameterized by `L` (`RebalanceListener`, default `dyn RebalanceListener`)
+/// and `A` (`Assignor`, default `dyn Assignor`) so `Send` bindings such as
+/// `barnabas-tokio` can instantiate
+/// `Consumer<Tokio, dyn RebalanceListener + Send, dyn Assignor + Send>` while
+/// thread-per-core bindings keep `!Send` listeners/assignors with zero `Send`
+/// bounds in `barnabas-client`.
+pub struct Consumer<
+    T: Transport,
+    L: ?Sized + RebalanceListener = dyn RebalanceListener,
+    A: ?Sized + barnabas_core::group::Assignor = dyn barnabas_core::group::Assignor,
+> {
     cluster: Cluster<T>,
     /// `(topic, partition)` → the offset the next fetch asks for.
     positions: BTreeMap<(String, i32), i64>,
@@ -259,7 +266,7 @@ pub struct Consumer<T: Transport> {
     prefetch: bool,
     /// The group this consumer belongs to, if it subscribed rather than
     /// assigned. See [`Self::subscribe`].
-    group: Option<crate::group::ClassicProtocol>,
+    group: Option<crate::group::ClassicProtocol<A>>,
     /// Where to start a partition the group has no committed offset for.
     reset: i64,
     /// Commit positions periodically without being asked.
@@ -267,7 +274,7 @@ pub struct Consumer<T: Transport> {
     /// When the last automatic commit happened.
     last_auto_commit: Option<std::time::Instant>,
     /// Told when partitions arrive and before they are taken away.
-    listener: Option<Box<dyn RebalanceListener>>,
+    listener: Option<Box<L>>,
     /// `(session, rebalance)`, applied when a group is joined.
     group_timeouts: Option<(Duration, Duration)>,
     /// Partitions held but not fetched. Separate from `positions` because a
@@ -293,10 +300,15 @@ struct Outstanding {
     generation: u64,
 }
 
-impl<T: Transport> Consumer<T> {
+impl<
+        T: Transport,
+        L: ?Sized + RebalanceListener,
+        A: ?Sized + barnabas_core::group::Assignor,
+    > Consumer<T, L, A>
+{
     /// A staged builder, which is the guided way in — see
     /// [`builder`](crate::builder).
-    pub fn builder(transport: T) -> crate::builder::ConsumerBuilder<T> {
+    pub fn builder(transport: T) -> crate::builder::ConsumerBuilder<T, L, A> {
         crate::builder::ConsumerBuilder::new(transport)
     }
 
@@ -439,7 +451,7 @@ impl<T: Transport> Consumer<T> {
         &mut self,
         group_id: &str,
         topics: Vec<String>,
-        assignor: Box<dyn barnabas_core::group::Assignor>,
+        assignor: Box<A>,
         reset: i64,
     ) -> Result<()> {
         self.discard_outstanding().await;
@@ -447,7 +459,7 @@ impl<T: Transport> Consumer<T> {
         self.paused.clear();
         self.reset = reset;
         let mut protocol =
-            crate::group::ClassicProtocol::new(group_id.to_owned(), topics, assignor);
+            crate::group::ClassicProtocol::with_assignor(group_id.to_owned(), topics, assignor);
         if let Some((session, rebalance)) = self.group_timeouts {
             protocol.set_session_timeout(i32::try_from(session.as_millis()).unwrap_or(i32::MAX));
             protocol
@@ -479,7 +491,7 @@ impl<T: Transport> Consumer<T> {
     ///
     /// The Kafka equivalent of `ConsumerRebalanceListener`. See
     /// [`RebalanceListener`] for why these are synchronous.
-    pub fn set_rebalance_listener(&mut self, listener: Box<dyn RebalanceListener>) {
+    pub fn set_rebalance_listener(&mut self, listener: Box<L>) {
         self.listener = Some(listener);
     }
 
@@ -1488,7 +1500,12 @@ fn decode_records(mut bytes: Bytes) -> Result<Vec<Record>> {
     Ok(all)
 }
 
-impl<T: Transport> Consumer<T> {
+impl<
+        T: Transport,
+        L: ?Sized + RebalanceListener,
+        A: ?Sized + barnabas_core::group::Assignor,
+    > Consumer<T, L, A>
+{
     /// Fetch every assigned partition, **one request per broker**.
     ///
     /// Records come back grouped in the batches the broker sent, because that

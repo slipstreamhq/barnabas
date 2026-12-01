@@ -22,6 +22,10 @@ kafka-protocol = { workspace = true }
 bytes          = { workspace = true }
 thiserror      = { workspace = true }
 # SASL/SCRAM. Pure Rust, no C, and small: HMAC and the two SHA-2 sizes Kafka's
-# SCRAM mechanisms name.
+# SCRAM mechanisms name, plus OS CSPRNG nonces, constant-time verify, and
+# secret zeroization.
 hmac           = "0.12"
 sha2           = "0.10"
+getrandom      = "0.3"
+subtle         = "2"
+zeroize        = "1"

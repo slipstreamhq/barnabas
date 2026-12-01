@@ -752,3 +752,77 @@ fn metadata_request() -> kafka_protocol::messages::MetadataRequest {
     req.topics = Some(vec![]);
     req
 }
+
+/// Regression test (#16): `SASL/PLAIN` must be refused before any socket opens
+/// when `Transport::is_encrypted()` is false.
+#[test]
+fn plain_sasl_is_refused_over_unencrypted_transport() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let err = barnabas_client::Cluster::connect_with_credentials(
+            Sim,
+            &bootstrap(),
+            "sim",
+            Some(barnabas_client::Credentials::plain("alice", "secret")),
+        )
+        .await
+        .err()
+        .expect("SASL/PLAIN on plaintext transport must be refused");
+
+        assert!(
+            matches!(err, barnabas_client::Error::Sasl(_)),
+            "expected Sasl error, got: {err}"
+        );
+        let j = journal();
+        assert!(
+            j.requests.is_empty(),
+            "refusal must happen before sending any request, saw {:?}",
+            j.requests
+        );
+    });
+}
+
+/// Regression test (#16): `SASL/PLAIN` is allowed when `Transport::is_encrypted()`
+/// returns `true`.
+#[test]
+fn plain_sasl_succeeds_over_encrypted_transport() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let _cluster = barnabas_client::Cluster::connect_with_credentials(
+            sim::EncryptedSim,
+            &bootstrap(),
+            "sim",
+            Some(barnabas_client::Credentials::plain("alice", "secret")),
+        )
+        .await
+        .expect("SASL/PLAIN on encrypted transport must succeed");
+
+        let j = journal();
+        assert_eq!(j.count(ApiKey::SaslHandshake), 1);
+        assert_eq!(j.count(ApiKey::SaslAuthenticate), 1);
+    });
+}
+
+/// Regression test (#13): `ConsumerBuilder::credentials` must authenticate the
+/// bootstrap connection itself (not only later broker connections).
+#[test]
+fn consumer_builder_authenticates_bootstrap_connection() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let _consumer = barnabas_client::Consumer::<Sim>::builder(Sim)
+            .bootstrap([BOOTSTRAP])
+            .client_id("sim")
+            .credentials(barnabas_client::Credentials::scram_sha256("alice", "secret"))
+            .build()
+            .await
+            .expect("SCRAM bootstrap auth must succeed");
+
+        let j = journal();
+        assert_eq!(j.count(ApiKey::ApiVersions), 1);
+        assert_eq!(j.count(ApiKey::SaslHandshake), 1);
+        assert_eq!(j.count(ApiKey::SaslAuthenticate), 2);
+    });
+}

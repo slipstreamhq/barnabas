@@ -103,6 +103,10 @@ struct World {
     /// The next sequence number each partition will accept. A real broker keeps
     /// this per producer id; one producer at a time is all the simulator needs.
     expected_sequence: std::collections::HashMap<i32, i32>,
+    /// Active SASL mechanism and SCRAM-SHA-256 server state for the current auth handshake.
+    sasl_mechanism: Option<String>,
+    scram_client_first_bare: Option<String>,
+    scram_server_first: Option<String>,
 }
 
 thread_local! {
@@ -211,6 +215,33 @@ impl Transport for Sim {
     async fn sleep(_dur: Duration) {}
 }
 
+/// A simulated TLS-wrapped transport (`is_encrypted() == true`).
+pub struct EncryptedSim;
+
+impl Transport for EncryptedSim {
+    type Stream = SimStream;
+
+    fn is_encrypted(&self) -> bool {
+        true
+    }
+
+    async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
+        Sim.connect(addr).await
+    }
+
+    async fn read(stream: &mut Self::Stream, buf: &mut [u8]) -> io::Result<usize> {
+        Sim::read(stream, buf).await
+    }
+
+    async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
+        Sim::write_all(stream, buf).await
+    }
+
+    async fn sleep(dur: Duration) {
+        Sim::sleep(dur).await;
+    }
+}
+
 /// What the scripted broker does with a request.
 enum Answer {
     Bytes(Vec<u8>),
@@ -312,6 +343,60 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
                 &header,
                 &produce_response(world, &req, fault),
             )
+        }
+        ApiKey::SaslHandshake => {
+            let req = SaslHandshakeRequest::decode(&mut buf, version).expect("sasl handshake");
+            world.sasl_mechanism = Some(req.mechanism.to_string());
+            world.scram_client_first_bare = None;
+            world.scram_server_first = None;
+            let mut r = SaslHandshakeResponse::default();
+            r.error_code = fault.unwrap_or(0);
+            r.mechanisms = vec![
+                StrBytes::from_static_str("PLAIN"),
+                StrBytes::from_static_str("SCRAM-SHA-256"),
+            ];
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::SaslAuthenticate => {
+            let req =
+                SaslAuthenticateRequest::decode(&mut buf, version).expect("sasl authenticate");
+            let mut r = SaslAuthenticateResponse::default();
+            r.error_code = fault.unwrap_or(0);
+            if r.error_code == 0 {
+                match world.sasl_mechanism.as_deref() {
+                    Some("PLAIN") => {
+                        if req.auth_bytes.as_ref() != b"\0alice\0secret" {
+                            r.error_code = 58; // SASL_AUTHENTICATION_FAILED
+                        }
+                    }
+                    Some("SCRAM-SHA-256") => {
+                        let text = std::str::from_utf8(&req.auth_bytes).expect("utf8 scram");
+                        if world.scram_client_first_bare.is_none() {
+                            let bare = text.strip_prefix("n,,").expect("gs2 header");
+                            let client_nonce = bare
+                                .split(',')
+                                .find_map(|p| p.strip_prefix("r="))
+                                .expect("client nonce");
+                            let server_first = format!("r={client_nonce}simserver,s=c2FsdA==,i=4096");
+                            world.scram_client_first_bare = Some(bare.to_owned());
+                            world.scram_server_first = Some(server_first.clone());
+                            r.auth_bytes = Bytes::from(server_first.into_bytes());
+                        } else {
+                            let bare = world.scram_client_first_bare.take().expect("bare");
+                            let server_first = world.scram_server_first.take().expect("first");
+                            let final_without_proof = text
+                                .rsplit_once(",p=")
+                                .expect("proof")
+                                .0;
+                            let auth_msg = format!("{bare},{server_first},{final_without_proof}");
+                            let sig = scram_sha256_server_sig(b"secret", b"salt", 4096, &auth_msg);
+                            r.auth_bytes = Bytes::from(format!("v={sig}").into_bytes());
+                        }
+                    }
+                    _ => r.error_code = 58,
+                }
+            }
+            encode(api_key, version, &header, &r)
         }
         ApiKey::ListOffsets => {
             let mut partition = list_offsets_response::ListOffsetsPartitionResponse::default();
@@ -463,4 +548,52 @@ fn encode<R: Encodable>(
 /// nothing to wait on and a plain block-on suffices.
 pub fn drive<F: std::future::Future>(fut: F) -> F::Output {
     futures_lite::future::block_on(fut)
+}
+
+fn scram_sha256_server_sig(password: &[u8], salt: &[u8], iterations: u32, auth_msg: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac key");
+        mac.update(data);
+        mac.finalize().into_bytes().to_vec()
+    }
+
+    let mut block = salt.to_vec();
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut prev = hmac_sha256(password, &block);
+    let mut salted = prev.clone();
+    for _ in 1..iterations {
+        prev = hmac_sha256(password, &prev);
+        for (a, b) in salted.iter_mut().zip(prev.iter()) {
+            *a ^= b;
+        }
+    }
+    let server_key = hmac_sha256(&salted, b"Server Key");
+    let sig = hmac_sha256(&server_key, auth_msg.as_bytes());
+
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in sig.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }

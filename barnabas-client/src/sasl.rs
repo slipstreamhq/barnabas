@@ -25,6 +25,15 @@
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha512};
+use subtle::ConstantTimeEq as _;
+use zeroize::Zeroize as _;
+
+/// Minimum PBKDF2 iteration count accepted in SCRAM (RFC 7677 / Kafka default).
+pub const MIN_SCRAM_ITERATIONS: u32 = 4096;
+
+/// Upper bound on PBKDF2 iterations to prevent a hostile peer from freezing a
+/// worker core with synchronous HMAC loops (e.g. `i=4294967295`).
+pub const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
 
 /// Which SASL mechanism to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +73,12 @@ pub struct Credentials {
     pub mechanism: SaslMechanism,
     pub username: String,
     pub password: String,
+}
+
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 impl std::fmt::Debug for Credentials {
@@ -131,6 +146,21 @@ pub fn plain_message(credentials: &Credentials) -> Vec<u8> {
     out
 }
 
+/// Validated PLAIN message, rejecting embedded NUL bytes in username or
+/// password (which are field separators in RFC 4616).
+///
+/// # Errors
+/// [`SaslError::Malformed`] if username or password contains a NUL byte.
+pub fn try_plain_message(credentials: &Credentials) -> Result<Vec<u8>, SaslError> {
+    if credentials.username.as_bytes().contains(&0) || credentials.password.as_bytes().contains(&0)
+    {
+        return Err(SaslError::Malformed(
+            "SASL/PLAIN username and password must not contain NUL bytes".to_owned(),
+        ));
+    }
+    Ok(plain_message(credentials))
+}
+
 // ── SCRAM (RFC 5802) ─────────────────────────────────────────────────────────
 
 /// A SCRAM exchange in progress.
@@ -145,6 +175,13 @@ pub struct ScramExchange {
     client_nonce: String,
     client_first_bare: String,
     server_signature: Vec<u8>,
+}
+
+impl Drop for ScramExchange {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.server_signature.zeroize();
+    }
 }
 
 impl ScramExchange {
@@ -172,9 +209,21 @@ impl ScramExchange {
     /// Consume the server-first message and produce client-final.
     ///
     /// # Errors
-    /// If the message is malformed, or the server's nonce does not extend ours
-    /// — which would mean the exchange is not the one we started.
+    /// If the mechanism is not SCRAM, the message is malformed, the iteration
+    /// count is out of bounds, or the server's nonce does not strictly extend
+    /// ours — which would mean the exchange is replayed or has zero server
+    /// entropy.
     pub fn client_final(&mut self, server_first: &[u8]) -> Result<Vec<u8>, SaslError> {
+        if !matches!(
+            self.mechanism,
+            SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512
+        ) {
+            return Err(SaslError::Malformed(format!(
+                "{} is not a SCRAM mechanism",
+                self.mechanism.as_str()
+            )));
+        }
+
         let text =
             std::str::from_utf8(server_first).map_err(|e| SaslError::Malformed(e.to_string()))?;
 
@@ -185,18 +234,26 @@ impl ScramExchange {
             .parse()
             .map_err(|_| SaslError::Malformed(text.to_owned()))?;
 
-        if !nonce.starts_with(&self.client_nonce) {
-            // The server must echo our nonce and append its own. Anything else
-            // is a different exchange being replayed at us.
+        if !(MIN_SCRAM_ITERATIONS..=MAX_SCRAM_ITERATIONS).contains(&iterations) {
+            return Err(SaslError::Malformed(format!(
+                "SCRAM iteration count {iterations} outside allowed range {MIN_SCRAM_ITERATIONS}..={MAX_SCRAM_ITERATIONS}"
+            )));
+        }
+
+        if !nonce.starts_with(&self.client_nonce) || nonce.len() <= self.client_nonce.len() {
+            // The server must echo our nonce and append non-empty entropy of
+            // its own (RFC 5802 §5.1).
             return Err(SaslError::Malformed(format!(
                 "server nonce {nonce} does not extend the client nonce"
             )));
         }
         let salt = base64_decode(salt_b64).ok_or_else(|| SaslError::Malformed(text.to_owned()))?;
 
-        let salted = hi(self.mechanism, self.password.as_bytes(), &salt, iterations);
-        let client_key = hmac(self.mechanism, &salted, b"Client Key");
-        let stored_key = hash(self.mechanism, &client_key);
+        let mut salted = hi(self.mechanism, self.password.as_bytes(), &salt, iterations);
+        // The raw password is no longer needed once SaltedPassword is derived.
+        self.password.zeroize();
+        let mut client_key = hmac(self.mechanism, &salted, b"Client Key");
+        let mut stored_key = hash(self.mechanism, &client_key);
 
         let final_without_proof = format!("c=biws,r={nonce}");
         let auth_message = format!(
@@ -204,17 +261,26 @@ impl ScramExchange {
             self.client_first_bare, text, final_without_proof
         );
 
-        let client_signature = hmac(self.mechanism, &stored_key, auth_message.as_bytes());
-        let proof: Vec<u8> = client_key
+        let mut client_signature = hmac(self.mechanism, &stored_key, auth_message.as_bytes());
+        let mut proof: Vec<u8> = client_key
             .iter()
             .zip(client_signature.iter())
             .map(|(a, b)| a ^ b)
             .collect();
 
-        let server_key = hmac(self.mechanism, &salted, b"Server Key");
+        let mut server_key = hmac(self.mechanism, &salted, b"Server Key");
         self.server_signature = hmac(self.mechanism, &server_key, auth_message.as_bytes());
 
-        Ok(format!("{final_without_proof},p={}", base64_encode(&proof)).into_bytes())
+        let out = format!("{final_without_proof},p={}", base64_encode(&proof)).into_bytes();
+
+        salted.zeroize();
+        client_key.zeroize();
+        stored_key.zeroize();
+        client_signature.zeroize();
+        proof.zeroize();
+        server_key.zeroize();
+
+        Ok(out)
     }
 
     /// Verify the server's final message.
@@ -223,17 +289,24 @@ impl ScramExchange {
     /// still complete the exchange from our side's perspective.
     ///
     /// # Errors
-    /// If the message is malformed, carries an error, or the signature does not
-    /// match.
+    /// If called before `client_final`, if the message is malformed or carries
+    /// an error, or if the signature does not match in constant time.
     pub fn verify(&self, server_final: &[u8]) -> Result<(), SaslError> {
+        if self.server_signature.is_empty() {
+            return Err(SaslError::Malformed(
+                "verify called before client_final".to_owned(),
+            ));
+        }
         let text =
             std::str::from_utf8(server_final).map_err(|e| SaslError::Malformed(e.to_string()))?;
         if let Some(err) = field(text, 'e') {
             return Err(SaslError::Malformed(err.to_owned()));
         }
-        let verifier = field(text, 'v').ok_or_else(|| SaslError::Malformed(text.to_owned()))?;
-        let expected = base64_encode(&self.server_signature);
-        if verifier == expected {
+        let verifier_b64 =
+            field(text, 'v').ok_or_else(|| SaslError::Malformed(text.to_owned()))?;
+        let verifier = base64_decode(verifier_b64)
+            .ok_or_else(|| SaslError::Malformed("invalid base64 server verifier".to_owned()))?;
+        if bool::from(verifier.as_slice().ct_eq(self.server_signature.as_slice())) {
             Ok(())
         } else {
             Err(SaslError::ServerSignature)
@@ -297,7 +370,7 @@ fn saslprep(username: &str) -> String {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     let mut out = String::new();
     for chunk in data.chunks(3) {
         let b = [
@@ -323,19 +396,44 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut bits = 0u32;
-    let mut count = 0;
-    let mut out = Vec::new();
-    for ch in text.bytes() {
-        if ch == b'=' {
-            break;
-        }
-        let value = B64.iter().position(|c| *c == ch)? as u32;
-        bits = (bits << 6) | value;
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            out.push((bits >> count) as u8);
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == bytes.len() / 4;
+        let v0 = B64.iter().position(|c| *c == chunk[0])? as u32;
+        let v1 = B64.iter().position(|c| *c == chunk[1])? as u32;
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+            if (v1 & 0x0f) != 0 {
+                return None;
+            }
+            out.push(((v0 << 2) | (v1 >> 4)) as u8);
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let v2 = B64.iter().position(|c| *c == chunk[2])? as u32;
+            if (v2 & 0x03) != 0 {
+                return None;
+            }
+            out.push(((v0 << 2) | (v1 >> 4)) as u8);
+            out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+        } else {
+            let v2 = B64.iter().position(|c| *c == chunk[2])? as u32;
+            let v3 = B64.iter().position(|c| *c == chunk[3])? as u32;
+            out.push(((v0 << 2) | (v1 >> 4)) as u8);
+            out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            out.push((((v2 & 0x03) << 6) | v3) as u8);
         }
     }
     Some(out)
@@ -467,5 +565,58 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 32);
         assert_eq!(b.len(), 64);
+    }
+
+    /// Regression test (#15): SCRAM must reject weak (< 4096, 0) and DoS-huge
+    /// (u32::MAX) iteration counts instantaneously.
+    #[test]
+    fn scram_rejects_weak_and_dos_iteration_counts() {
+        for iters in [0u32, 1, 100, 4095, 1_000_001, u32::MAX] {
+            let creds = Credentials::scram_sha256("user", "pencil");
+            let (mut exchange, _) = ScramExchange::start(&creds, "clientNONCE");
+            let msg = format!("r=clientNONCEserver,s=c2FsdA==,i={iters}");
+            let err = exchange
+                .client_final(msg.as_bytes())
+                .expect_err("out-of-bounds iteration count must be rejected");
+            assert!(matches!(err, SaslError::Malformed(_)), "iters={iters}");
+        }
+    }
+
+    /// Regression test (#24): calling `verify(b"v=")` before `client_final()`
+    /// must fail, and a server nonce equal to the client nonce (0 server entropy)
+    /// must be rejected.
+    #[test]
+    fn scram_rejects_out_of_order_verify_and_zero_entropy_server_nonce() {
+        let creds = Credentials::scram_sha256("user", "pencil");
+        let (mut exchange, _) = ScramExchange::start(&creds, "clientNONCE");
+        assert!(
+            exchange.verify(b"v=").is_err(),
+            "verify before client_final must fail"
+        );
+        let err = exchange
+            .client_final(b"r=clientNONCE,s=c2FsdA==,i=4096")
+            .expect_err("server must append non-empty entropy to client nonce");
+        assert!(matches!(err, SaslError::Malformed(_)));
+    }
+
+    /// Regression test (#26): strict base64 rejects trailing junk after `=`,
+    /// `ScramExchange` rejects `SaslMechanism::Plain`, and `try_plain_message`
+    /// rejects NUL bytes in username or password.
+    #[test]
+    fn strict_base64_and_scram_mechanism_validation() {
+        assert!(base64_decode("Zm8=JUNK").is_none());
+        assert!(base64_decode("A").is_none());
+        let plain_creds = Credentials::plain("user", "pass");
+        let (mut exchange, _) = ScramExchange::start(&plain_creds, "clientNONCE");
+        assert!(exchange
+            .client_final(b"r=clientNONCEserver,s=c2FsdA==,i=4096")
+            .is_err());
+
+        assert_eq!(
+            try_plain_message(&Credentials::plain("alice", "secret")).unwrap(),
+            b"\0alice\0secret"
+        );
+        assert!(try_plain_message(&Credentials::plain("al\0ice", "secret")).is_err());
+        assert!(try_plain_message(&Credentials::plain("alice", "sec\0ret")).is_err());
     }
 }

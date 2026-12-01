@@ -29,12 +29,16 @@
 //! The constructors remain: they are the shortest path when nothing optional is
 //! wanted, and the builder is written in terms of them.
 
+use std::marker::PhantomData;
 use std::time::Duration;
 
+use barnabas_core::group::Assignor;
 use barnabas_core::{IsolationLevel, Partitioner};
 use kafka_protocol::records::Compression;
 
-use crate::{Consumer, Credentials, Producer, Result, Transport, EARLIEST, LATEST};
+use crate::{
+    Consumer, Credentials, Producer, RebalanceListener, Result, Transport, EARLIEST, LATEST,
+};
 
 /// Where a partition starts reading.
 ///
@@ -62,19 +66,27 @@ impl StartOffset {
 // ── consumer ─────────────────────────────────────────────────────────────────
 
 /// Stage 1: has a transport, needs a bootstrap list.
-pub struct ConsumerBuilder<T> {
+pub struct ConsumerBuilder<
+    T,
+    L: ?Sized + RebalanceListener = dyn RebalanceListener,
+    A: ?Sized + Assignor = dyn Assignor,
+> {
     transport: T,
+    _marker: PhantomData<(Box<L>, Box<A>)>,
 }
 
-impl<T: Transport> ConsumerBuilder<T> {
+impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor> ConsumerBuilder<T, L, A> {
     pub(crate) fn new(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            _marker: PhantomData,
+        }
     }
 
     /// The brokers to contact first. Any one that answers is enough; the rest
     /// of the cluster comes from its metadata.
     #[must_use]
-    pub fn bootstrap<I, S>(self, addrs: I) -> ConsumerNeedsClientId<T>
+    pub fn bootstrap<I, S>(self, addrs: I) -> ConsumerNeedsClientId<T, L, A>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -82,22 +94,30 @@ impl<T: Transport> ConsumerBuilder<T> {
         ConsumerNeedsClientId {
             transport: self.transport,
             bootstrap: addrs.into_iter().map(Into::into).collect(),
+            _marker: PhantomData,
         }
     }
 }
 
 /// Stage 2: needs a client id.
-pub struct ConsumerNeedsClientId<T> {
+pub struct ConsumerNeedsClientId<
+    T,
+    L: ?Sized + RebalanceListener = dyn RebalanceListener,
+    A: ?Sized + Assignor = dyn Assignor,
+> {
     transport: T,
     bootstrap: Vec<String>,
+    _marker: PhantomData<(Box<L>, Box<A>)>,
 }
 
-impl<T: Transport> ConsumerNeedsClientId<T> {
+impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor>
+    ConsumerNeedsClientId<T, L, A>
+{
     /// How this client identifies itself to the broker. It appears in the
     /// broker's logs and metrics, so it is worth making it say which service
     /// this is.
     #[must_use]
-    pub fn client_id(self, client_id: impl Into<String>) -> ConsumerReady<T> {
+    pub fn client_id(self, client_id: impl Into<String>) -> ConsumerReady<T, L, A> {
         ConsumerReady {
             transport: self.transport,
             bootstrap: self.bootstrap,
@@ -109,12 +129,17 @@ impl<T: Transport> ConsumerNeedsClientId<T> {
             incremental: None,
             assignments: Vec::new(),
             every_partition: Vec::new(),
+            _marker: PhantomData,
         }
     }
 }
 
 /// Stage 3: everything required is present; the rest is optional.
-pub struct ConsumerReady<T> {
+pub struct ConsumerReady<
+    T,
+    L: ?Sized + RebalanceListener = dyn RebalanceListener,
+    A: ?Sized + Assignor = dyn Assignor,
+> {
     transport: T,
     bootstrap: Vec<String>,
     client_id: String,
@@ -125,9 +150,10 @@ pub struct ConsumerReady<T> {
     incremental: Option<bool>,
     assignments: Vec<(String, i32, StartOffset)>,
     every_partition: Vec<(String, StartOffset)>,
+    _marker: PhantomData<(Box<L>, Box<A>)>,
 }
 
-impl<T: Transport> ConsumerReady<T> {
+impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor> ConsumerReady<T, L, A> {
     /// Defaults to [`IsolationLevel::ReadCommitted`] — the safe end, since
     /// READ_UNCOMMITTED shows records from transactions that later aborted.
     #[must_use]
@@ -225,23 +251,15 @@ impl<T: Transport> ConsumerReady<T> {
     /// # Errors
     /// If no bootstrap address answers, authentication fails, or a topic or
     /// partition in an assignment does not exist.
-    pub async fn build(self) -> Result<Consumer<T>> {
-        let mut consumer = if self.credentials.is_some() {
-            let mut cluster =
-                crate::Cluster::connect(self.transport, &self.bootstrap, &self.client_id).await?;
-            if let Some(credentials) = self.credentials {
-                cluster.set_credentials(credentials);
-            }
-            Consumer::from_cluster(cluster, self.isolation)
-        } else {
-            Consumer::new(
-                self.transport,
-                &self.bootstrap,
-                &self.client_id,
-                self.isolation,
-            )
-            .await?
-        };
+    pub async fn build(self) -> Result<Consumer<T, L, A>> {
+        let cluster = crate::Cluster::connect_with_credentials(
+            self.transport,
+            &self.bootstrap,
+            &self.client_id,
+            self.credentials,
+        )
+        .await?;
+        let mut consumer = Consumer::from_cluster(cluster, self.isolation);
 
         // Settings before assignments: `add` resolves offsets with a request,
         // and it should use the settings the caller asked for.
@@ -308,6 +326,7 @@ impl<T: Transport> ProducerNeedsClientId<T> {
             bootstrap: self.bootstrap,
             client_id: client_id.into(),
             transactional_id: None,
+            credentials: None,
             compression: None,
             partitioner: None,
             max_in_flight: None,
@@ -325,6 +344,7 @@ pub struct ProducerReady<T> {
     bootstrap: Vec<String>,
     client_id: String,
     transactional_id: Option<String>,
+    credentials: Option<Credentials>,
     compression: Option<Compression>,
     partitioner: Option<Partitioner>,
     max_in_flight: Option<usize>,
@@ -340,6 +360,14 @@ impl<T: Transport> ProducerReady<T> {
     #[must_use]
     pub fn transactional_id(mut self, id: impl Into<String>) -> Self {
         self.transactional_id = Some(id.into());
+        self
+    }
+
+    /// SASL credentials. Pair `PLAIN` with TLS; plaintext transports reject
+    /// `PLAIN`.
+    #[must_use]
+    pub fn credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
         self
     }
 
@@ -376,10 +404,24 @@ impl<T: Transport> ProducerReady<T> {
     pub async fn build(self) -> Result<Producer<T>> {
         let mut producer = match &self.transactional_id {
             Some(id) => {
-                Producer::transactional(self.transport, &self.bootstrap, &self.client_id, id)
-                    .await?
+                Producer::transactional_with_credentials(
+                    self.transport,
+                    &self.bootstrap,
+                    &self.client_id,
+                    id,
+                    self.credentials,
+                )
+                .await?
             }
-            None => Producer::idempotent(self.transport, &self.bootstrap, &self.client_id).await?,
+            None => {
+                Producer::idempotent_with_credentials(
+                    self.transport,
+                    &self.bootstrap,
+                    &self.client_id,
+                    self.credentials,
+                )
+                .await?
+            }
         };
         if let Some(compression) = self.compression {
             producer.set_compression(compression);
