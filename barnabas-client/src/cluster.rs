@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use barnabas_core::{BrokerAddr, Connection, Metadata};
+use barnabas_core::{Connection, Metadata};
 use bytes::Bytes;
 use kafka_protocol::messages::{
     metadata_request::MetadataRequestTopic, ApiKey, ApiVersionsRequest, ApiVersionsResponse,
@@ -519,12 +519,12 @@ impl<T: Transport> Cluster<T> {
             }
             // Checkout BEFORE awaiting so future drop/cancellation, codec
             // errors, or timeouts leave the poisoned socket evicted.
-            let mut broker = self.take_broker(addr).await?;
+            let (key, mut broker) = self.take_broker_entry(addr).await?;
             let outcome = with_timeout::<T, _>(timeout, broker.call(api_key, version, req)).await;
 
             match outcome {
                 Some(Ok(resp)) => {
-                    self.conns.insert(addr.to_owned(), broker);
+                    self.conns.insert(key, broker);
                     return Ok(resp);
                 }
                 Some(Err(Error::Io(e))) => {
@@ -536,7 +536,7 @@ impl<T: Transport> Cluster<T> {
                 None => {
                     return Err(Error::Timeout {
                         op: api_key,
-                        addr: addr.to_owned(),
+                        addr: key,
                     });
                 }
             }
@@ -570,7 +570,7 @@ impl<T: Transport> Cluster<T> {
                     });
                 }
             }
-            let mut broker = self.take_broker(addr).await?;
+            let (key, mut broker) = self.take_broker_entry(addr).await?;
             let version = broker.negotiated(api_key, preferred);
             let req = build_req(version);
             let outcome =
@@ -578,7 +578,7 @@ impl<T: Transport> Cluster<T> {
 
             match outcome {
                 Some(Ok(resp)) => {
-                    self.conns.insert(addr.to_owned(), broker);
+                    self.conns.insert(key, broker);
                     return Ok((version, resp));
                 }
                 Some(Err(Error::Io(e))) => {
@@ -590,7 +590,7 @@ impl<T: Transport> Cluster<T> {
                 None => {
                     return Err(Error::Timeout {
                         op: api_key,
-                        addr: addr.to_owned(),
+                        addr: key,
                     });
                 }
             }
@@ -641,11 +641,11 @@ impl<T: Transport> Cluster<T> {
     ) -> Result<()> {
         let timeout = self.request_timeout;
         for attempt in 0..2 {
-            let mut broker = self.take_broker(addr).await?;
+            let (key, mut broker) = self.take_broker_entry(addr).await?;
             let was_idle = broker.in_flight() == 0;
             match with_timeout::<T, _>(timeout, broker.send(api_key, version, req)).await {
                 Some(Ok(())) => {
-                    self.conns.insert(addr.to_owned(), broker);
+                    self.conns.insert(key, broker);
                     return Ok(());
                 }
                 Some(Err(Error::Io(e))) => {
@@ -657,7 +657,7 @@ impl<T: Transport> Cluster<T> {
                 None => {
                     return Err(Error::Timeout {
                         op: api_key,
-                        addr: addr.to_owned(),
+                        addr: key,
                     });
                 }
             }
@@ -809,10 +809,10 @@ impl<T: Transport> Cluster<T> {
                     });
                 }
             }
-            let mut broker = self.take_coordinator_broker(addr).await?;
+            let (key, mut broker) = self.take_coordinator_broker_entry(addr).await?;
             match with_timeout::<T, _>(timeout, broker.call(api_key, version, req)).await {
                 Some(Ok(resp)) => {
-                    self.coordinator_conns.insert(addr.to_owned(), broker);
+                    self.coordinator_conns.insert(key, broker);
                     return Ok(resp);
                 }
                 Some(Err(Error::Io(e))) => {
@@ -824,7 +824,7 @@ impl<T: Transport> Cluster<T> {
                 None => {
                     return Err(Error::Timeout {
                         op: api_key,
-                        addr: addr.to_owned(),
+                        addr: key,
                     });
                 }
             }
@@ -857,13 +857,13 @@ impl<T: Transport> Cluster<T> {
                     });
                 }
             }
-            let mut broker = self.take_coordinator_broker(addr).await?;
+            let (key, mut broker) = self.take_coordinator_broker_entry(addr).await?;
             let version = broker.negotiated(api_key, preferred);
             let req = build_req(version);
             match with_timeout::<T, _>(timeout, broker.call_versioned(api_key, version, &req)).await
             {
                 Some(Ok(resp)) => {
-                    self.coordinator_conns.insert(addr.to_owned(), broker);
+                    self.coordinator_conns.insert(key, broker);
                     return Ok((version, resp));
                 }
                 Some(Err(Error::Io(e))) => {
@@ -875,7 +875,7 @@ impl<T: Transport> Cluster<T> {
                 None => {
                     return Err(Error::Timeout {
                         op: api_key,
-                        addr: addr.to_owned(),
+                        addr: key,
                     });
                 }
             }
@@ -1025,32 +1025,34 @@ impl<T: Transport> Cluster<T> {
         Ok(self.conns.get_mut(&addr).expect("just found or inserted"))
     }
 
-    async fn take_broker(&mut self, addr: &str) -> Result<Broker<T>> {
-        if let Some(broker) = self.conns.remove(addr) {
-            return Ok(broker);
+    async fn take_broker_entry(&mut self, addr: &str) -> Result<(String, Broker<T>)> {
+        if let Some(entry) = self.conns.remove_entry(addr) {
+            return Ok(entry);
         }
-        Broker::<T>::connect(
+        let broker = Broker::<T>::connect(
             &self.transport,
             addr,
             &self.client_id,
             self.credentials.as_ref(),
             self.request_timeout,
         )
-        .await
+        .await?;
+        Ok((addr.to_owned(), broker))
     }
 
-    async fn take_coordinator_broker(&mut self, addr: &str) -> Result<Broker<T>> {
-        if let Some(broker) = self.coordinator_conns.remove(addr) {
-            return Ok(broker);
+    async fn take_coordinator_broker_entry(&mut self, addr: &str) -> Result<(String, Broker<T>)> {
+        if let Some(entry) = self.coordinator_conns.remove_entry(addr) {
+            return Ok(entry);
         }
-        Broker::<T>::connect(
+        let broker = Broker::<T>::connect(
             &self.transport,
             addr,
             &self.client_id,
             self.credentials.as_ref(),
             self.request_timeout,
         )
-        .await
+        .await?;
+        Ok((addr.to_owned(), broker))
     }
 
     /// Ask any broker for `topic`'s metadata and merge it in.
@@ -1129,6 +1131,14 @@ impl<T: Transport> Cluster<T> {
             .is_none_or(|at| at.elapsed() >= self.metadata_max_age)
     }
 
+    /// When `topic`'s metadata will next expire, or `None` if it has never been
+    /// fetched yet.
+    pub(crate) fn metadata_expiry(&self, topic: &str) -> Option<Instant> {
+        self.refreshed_at
+            .get(topic)
+            .and_then(|at| at.checked_add(self.metadata_max_age))
+    }
+
     /// Re-read this topic if it is stale, and report `(before, after)` if its
     /// partition count **grew**.
     ///
@@ -1184,13 +1194,13 @@ impl<T: Transport> Cluster<T> {
     /// happens briefly during a controller election and is a wait, not a
     /// failure, so callers retry it.
     pub async fn controller_addr(&mut self) -> Result<String> {
-        if let Some(broker) = self.metadata.controller() {
-            return Ok(broker.addr());
+        if let Some(addr) = self.metadata.controller_addr_str() {
+            return Ok(addr.to_owned());
         }
         self.refresh_cluster().await?;
         self.metadata
-            .controller()
-            .map(barnabas_core::metadata::BrokerAddr::addr)
+            .controller_addr_str()
+            .map(str::to_owned)
             .ok_or(Error::Missing("a controller"))
     }
 
@@ -1207,13 +1217,13 @@ impl<T: Transport> Cluster<T> {
     /// [`Error::NoLeader`] so a caller can back off and try again rather than
     /// treat it as fatal.
     pub async fn leader_addr(&mut self, topic: &str, partition: i32) -> Result<String> {
-        if let Some(addr) = self.metadata.leader_for(topic, partition) {
-            return Ok(addr.addr());
+        if let Some(addr) = self.metadata.leader_addr_str(topic, partition) {
+            return Ok(addr.to_owned());
         }
         self.refresh_metadata(topic).await?;
         self.metadata
-            .leader_for(topic, partition)
-            .map(BrokerAddr::addr)
+            .leader_addr_str(topic, partition)
+            .map(str::to_owned)
             .ok_or_else(|| Error::NoLeader {
                 topic: topic.to_owned(),
                 partition,

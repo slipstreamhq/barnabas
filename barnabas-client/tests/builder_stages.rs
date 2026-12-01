@@ -33,7 +33,10 @@ fn the_stages_chain_in_order() {
         .bootstrap(["localhost:9092"])
         .client_id("my-app")
         .assign("events", 0, StartOffset::Earliest)
-        .max_wait(std::time::Duration::from_millis(50));
+        .max_wait(std::time::Duration::from_millis(50))
+        .max_partition_bytes(2 * 1024 * 1024)
+        .max_response_bytes(16 * 1024 * 1024)
+        .min_bytes(4096);
     // Not awaited: building would connect, and there is nothing to connect to.
     let _ = ready;
 

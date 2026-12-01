@@ -89,8 +89,9 @@ struct Staged {
     /// Estimated encoded size, so the batch-size check costs nothing.
     bytes: usize,
     /// When the **first** record arrived — the linger clock starts then, not
-    /// at the last one, or a steady stream would never be sent.
-    since: std::time::Instant,
+    /// at the last one, or a steady stream would never be sent. `None` when
+    /// staged while `linger == 0` so the zero-linger path skips `Instant::now()`.
+    since: Option<std::time::Instant>,
 }
 
 /// One encoded batch in `pending`, with its sequence range and attempt count.
@@ -152,14 +153,15 @@ pub struct Producer<T: Transport> {
     /// Round-robin counter for null-keyed records. See
     /// [`barnabas_core::partitioner`].
     round_robin: u32,
-    /// Encoded batches waiting to go out, per partition, **in sequence order**.
-    /// The order is the invariant the whole pipelining scheme rests on.
-    pending: BTreeMap<(String, i32), VecDeque<QueuedBatch>>,
+    /// Encoded batches waiting to go out, per topic and partition, **in
+    /// sequence order**. Nested by topic so hot `enqueue`/`send` calls do not
+    /// allocate `topic.to_owned()`.
+    pending: BTreeMap<String, BTreeMap<i32, VecDeque<QueuedBatch>>>,
     /// How many `Produce` requests may be in flight on one connection.
     max_in_flight: usize,
-    /// Records accumulating per partition, not yet encoded. Empty unless a
-    /// caller uses [`Producer::produce`].
-    staged: BTreeMap<(String, i32), Staged>,
+    /// Records accumulating per topic and partition, not yet encoded. Empty
+    /// unless a caller uses [`Producer::produce`].
+    staged: BTreeMap<String, BTreeMap<i32, Staged>>,
     /// How long a partial batch may wait for company. Zero by default, which
     /// is Kafka's default and means "send as soon as asked".
     linger: Duration,
@@ -628,12 +630,14 @@ impl<T: Transport> Producer<T> {
         self.staged.clear();
         let dropped = std::mem::take(&mut self.pending);
         let mut any_attempted = false;
-        for ((topic, partition), queue) in dropped {
-            if queue.iter().any(|b| b.attempts > 0) {
-                any_attempted = true;
-            } else if let Some(first) = queue.front() {
-                self.state
-                    .rewind_unsent(&topic, partition, first.range.base);
+        for (topic, parts) in dropped {
+            for (partition, queue) in parts {
+                if queue.iter().any(|b| b.attempts > 0) {
+                    any_attempted = true;
+                } else if let Some(first) = queue.front() {
+                    self.state
+                        .rewind_unsent(&topic, partition, first.range.base);
+                }
             }
         }
         self.needs_epoch_bump |= any_attempted;
@@ -879,6 +883,9 @@ impl<T: Transport> Producer<T> {
     /// per transaction, and a transaction can be as short as a checkpoint
     /// interval.
     async fn enroll_all(&mut self, topic: &str, partitions: &[i32]) -> Result<()> {
+        if !self.state.is_transactional() {
+            return Ok(());
+        }
         let needed: Vec<i32> = partitions
             .iter()
             .copied()
@@ -951,6 +958,43 @@ impl<T: Transport> Producer<T> {
     /// # Errors
     /// If the producer is fenced, no transaction is open when one is required,
     /// or the broker answers with an error that is not about leadership.
+    fn push_pending(&mut self, topic: &str, partition: i32, batch: QueuedBatch) {
+        if let Some(parts) = self.pending.get_mut(topic) {
+            parts.entry(partition).or_default().push_back(batch);
+        } else {
+            let mut parts = BTreeMap::new();
+            let mut q = VecDeque::new();
+            q.push_back(batch);
+            parts.insert(partition, q);
+            self.pending.insert(topic.to_owned(), parts);
+        }
+    }
+
+    fn pending_get(&self, topic: &str, partition: i32) -> Option<&VecDeque<QueuedBatch>> {
+        self.pending.get(topic)?.get(&partition)
+    }
+
+    fn pending_get_mut(
+        &mut self,
+        topic: &str,
+        partition: i32,
+    ) -> Option<&mut VecDeque<QueuedBatch>> {
+        self.pending.get_mut(topic)?.get_mut(&partition)
+    }
+
+    fn prune_pending(&mut self) {
+        for parts in self.pending.values_mut() {
+            parts.retain(|_, queue| !queue.is_empty());
+        }
+        self.pending.retain(|_, parts| !parts.is_empty());
+    }
+
+    fn first_pending_key(&self) -> (String, i32) {
+        let (topic, parts) = self.pending.iter().next().expect("non-empty");
+        let (&partition, _) = parts.iter().next().expect("non-empty");
+        (topic.clone(), partition)
+    }
+
     pub async fn send(
         &mut self,
         topic: &str,
@@ -960,10 +1004,7 @@ impl<T: Transport> Producer<T> {
         if records.is_empty() {
             return Ok(-1);
         }
-        let target_idx = self
-            .pending
-            .get(&(topic.to_owned(), partition))
-            .map_or(0, VecDeque::len);
+        let target_idx = self.pending_get(topic, partition).map_or(0, VecDeque::len);
         self.enqueue(topic, partition, records).await?;
         let written = self.flush().await?;
         Ok(written
@@ -1000,10 +1041,7 @@ impl<T: Transport> Producer<T> {
         // can be allocated for it; idempotent ones do no work here.
         self.enroll_all(topic, &[partition]).await?;
         let batch = self.encode_for(topic, partition, records)?;
-        self.pending
-            .entry((topic.to_owned(), partition))
-            .or_default()
-            .push_back(batch);
+        self.push_pending(topic, partition, batch);
         Ok(())
     }
 
@@ -1090,14 +1128,17 @@ impl<T: Transport> Producer<T> {
             + record.value.as_ref().map_or(0, bytes::Bytes::len)
             + RECORD_OVERHEAD;
 
-        let staged = self
-            .staged
-            .entry((topic.to_owned(), partition))
-            .or_insert_with(|| Staged {
-                records: Vec::new(),
-                bytes: 0,
-                since: std::time::Instant::now(),
-            });
+        let track_linger = !self.linger.is_zero();
+        let parts = if let Some(existing) = self.staged.get_mut(topic) {
+            existing
+        } else {
+            self.staged.entry(topic.to_owned()).or_default()
+        };
+        let staged = parts.entry(partition).or_insert_with(|| Staged {
+            records: Vec::new(),
+            bytes: 0,
+            since: track_linger.then(std::time::Instant::now),
+        });
         staged.records.push(record);
         staged.bytes += bytes;
 
@@ -1115,7 +1156,12 @@ impl<T: Transport> Producer<T> {
     pub fn linger_deadline(&self) -> Option<std::time::Instant> {
         self.staged
             .values()
-            .map(|staged| staged.since + self.linger)
+            .flat_map(BTreeMap::values)
+            .map(|staged| {
+                staged
+                    .since
+                    .map_or_else(std::time::Instant::now, |since| since + self.linger)
+            })
             .min()
     }
 
@@ -1137,31 +1183,40 @@ impl<T: Transport> Producer<T> {
         if keys.is_empty() {
             return Ok(());
         }
-        // Group partitions by topic so enrollment is one RPC per topic and
-        // every staged batch stays intact in `self.staged` across `.await`.
-        let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
+        if self.state.is_transactional() {
+            // Group partitions by topic so enrollment is one RPC per topic and
+            // every staged batch stays intact in `self.staged` across `.await`.
+            let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
+            for (topic, partition) in keys {
+                by_topic.entry(topic.as_str()).or_default().push(*partition);
+            }
+            for (topic, partitions) in by_topic {
+                self.enroll_all(topic, &partitions).await?;
+            }
+        }
         for (topic, partition) in keys {
-            by_topic.entry(topic.as_str()).or_default().push(*partition);
-        }
-        for (topic, partitions) in by_topic {
-            self.enroll_all(topic, &partitions).await?;
-        }
-        for key in keys {
-            let Some(staged) = self.staged.remove(key) else {
+            let Some(staged) = self
+                .staged
+                .get_mut(topic)
+                .and_then(|parts| parts.remove(partition))
+            else {
                 continue;
             };
+            if self.staged.get(topic).is_some_and(BTreeMap::is_empty) {
+                self.staged.remove(topic);
+            }
             if staged.records.is_empty() {
                 continue;
             }
-            match self.encode_for(&key.0, key.1, &staged.records) {
+            match self.encode_for(topic, *partition, &staged.records) {
                 Ok(batch) => {
-                    self.pending
-                        .entry(key.clone())
-                        .or_default()
-                        .push_back(batch);
+                    self.push_pending(topic, *partition, batch);
                 }
                 Err(e) => {
-                    self.staged.insert(key.clone(), staged);
+                    self.staged
+                        .entry(topic.clone())
+                        .or_default()
+                        .insert(*partition, staged);
                     return Err(e);
                 }
             }
@@ -1172,14 +1227,25 @@ impl<T: Transport> Producer<T> {
     /// Encode and send whatever is full or overdue, leaving partial recent
     /// batches on other partitions staged.
     async fn send_ready(&mut self) -> Result<()> {
-        let now = std::time::Instant::now();
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        let batch_size = self.batch_size;
+        let linger = self.linger;
+        let now = (!linger.is_zero()).then(std::time::Instant::now);
         let ready: Vec<(String, i32)> = self
             .staged
             .iter()
-            .filter(|(_, staged)| {
-                staged.bytes >= self.batch_size || now.duration_since(staged.since) >= self.linger
+            .flat_map(|(topic, parts)| {
+                parts.iter().filter_map(move |(&partition, staged)| {
+                    let due = staged.bytes >= batch_size
+                        || match (now, staged.since) {
+                            (Some(now), Some(since)) => now.duration_since(since) >= linger,
+                            _ => true,
+                        };
+                    due.then(|| (topic.clone(), partition))
+                })
             })
-            .map(|(key, _)| key.clone())
             .collect();
         if ready.is_empty() {
             return Ok(());
@@ -1193,7 +1259,14 @@ impl<T: Transport> Producer<T> {
     ///
     /// What [`Self::flush`] does first, and what makes "flush" mean everything.
     async fn drain_staged(&mut self) -> Result<()> {
-        let keys: Vec<(String, i32)> = self.staged.keys().cloned().collect();
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<(String, i32)> = self
+            .staged
+            .iter()
+            .flat_map(|(topic, parts)| parts.keys().map(move |&p| (topic.clone(), p)))
+            .collect();
         self.promote_staged(&keys).await
     }
 
@@ -1217,7 +1290,12 @@ impl<T: Transport> Producer<T> {
     /// included — one staged partition counts as the one batch it will become.
     #[must_use]
     pub fn queued(&self) -> usize {
-        self.pending.values().map(VecDeque::len).sum::<usize>() + self.staged.len()
+        self.pending
+            .values()
+            .flat_map(BTreeMap::values)
+            .map(VecDeque::len)
+            .sum::<usize>()
+            + self.staged.values().map(BTreeMap::len).sum::<usize>()
     }
 
     /// Allocate this batch's sequence numbers and encode it **once**.
@@ -1285,7 +1363,7 @@ impl<T: Transport> Producer<T> {
         let mut written: Vec<(String, i32, i64)> = Vec::new();
 
         for attempt in 0..MAX_RETRIES {
-            self.pending.retain(|_, queue| !queue.is_empty());
+            self.prune_pending();
             if self.pending.is_empty() {
                 written.sort_unstable();
                 return Ok(written);
@@ -1294,7 +1372,12 @@ impl<T: Transport> Producer<T> {
             // Route: which broker leads each partition that still has work.
             let mut by_broker: BTreeMap<String, Vec<(String, i32)>> = BTreeMap::new();
             let mut unroutable = false;
-            for (topic, partition) in self.pending.keys().cloned().collect::<Vec<_>>() {
+            let pending_keys: Vec<(String, i32)> = self
+                .pending
+                .iter()
+                .flat_map(|(topic, parts)| parts.keys().map(move |&p| (topic.clone(), p)))
+                .collect();
+            for (topic, partition) in pending_keys {
                 match self.cluster.leader_addr(&topic, partition).await {
                     Ok(addr) => by_broker.entry(addr).or_default().push((topic, partition)),
                     // A topic still being created has no leader yet; a wait,
@@ -1305,7 +1388,7 @@ impl<T: Transport> Producer<T> {
             }
             if by_broker.is_empty() {
                 if !unroutable || attempt + 1 == MAX_RETRIES {
-                    let (topic, partition) = self.pending.keys().next().expect("non-empty").clone();
+                    let (topic, partition) = self.first_pending_key();
                     return Err(Error::NoLeader { topic, partition });
                 }
                 Self::backoff(attempt).await;
@@ -1371,8 +1454,7 @@ impl<T: Transport> Producer<T> {
                             // send (`attempts < 2`) it is real corruption.
                             if *code == ErrorCode::DUPLICATE_SEQUENCE_NUMBER {
                                 let was_retried = self
-                                    .pending
-                                    .get(key)
+                                    .pending_get(&key.0, key.1)
                                     .and_then(|q| q.get(round))
                                     .is_some_and(|b| b.attempts >= 2);
                                 if was_retried {
@@ -1414,7 +1496,7 @@ impl<T: Transport> Producer<T> {
                     if failed_at.get(key).is_some_and(|first| round >= *first) {
                         continue;
                     }
-                    if let Some(queue) = self.pending.get_mut(key) {
+                    if let Some(queue) = self.pending_get_mut(&key.0, key.1) {
                         if queue.pop_front().is_some() {
                             let offset = self
                                 .offsets
@@ -1438,19 +1520,13 @@ impl<T: Transport> Producer<T> {
                 }
             }
 
-            self.pending.retain(|_, queue| !queue.is_empty());
+            self.prune_pending();
             if self.pending.is_empty() {
                 written.sort_unstable();
                 return Ok(written);
             }
             if needs_refresh {
-                let mut topics: Vec<String> = self
-                    .pending
-                    .keys()
-                    .map(|(topic, _)| topic.clone())
-                    .collect();
-                topics.sort_unstable();
-                topics.dedup();
+                let topics: Vec<String> = self.pending.keys().cloned().collect();
                 for topic in topics {
                     self.cluster.refresh_metadata(&topic).await?;
                 }
@@ -1458,7 +1534,7 @@ impl<T: Transport> Producer<T> {
             Self::backoff(attempt).await;
         }
 
-        let (topic, partition) = self.pending.keys().next().expect("non-empty").clone();
+        let (topic, partition) = self.first_pending_key();
         Err(Error::NoLeader { topic, partition })
     }
 
@@ -1467,7 +1543,7 @@ impl<T: Transport> Producer<T> {
         by_broker
             .values()
             .flatten()
-            .filter_map(|key| self.pending.get(key).map(VecDeque::len))
+            .filter_map(|(topic, partition)| self.pending_get(topic, *partition).map(VecDeque::len))
             .max()
             .unwrap_or(0)
             .min(self.max_in_flight)
@@ -1489,7 +1565,10 @@ impl<T: Transport> Producer<T> {
             for (addr, keys) in by_broker {
                 let taking: Vec<(String, i32)> = keys
                     .iter()
-                    .filter(|key| self.pending.get(*key).is_some_and(|q| q.len() > round))
+                    .filter(|(topic, partition)| {
+                        self.pending_get(topic, *partition)
+                            .is_some_and(|q| q.len() > round)
+                    })
                     .cloned()
                     .collect();
                 if taking.is_empty() {
@@ -1499,8 +1578,11 @@ impl<T: Transport> Producer<T> {
                 // Mark attempted BEFORE awaiting write_all so a partial write
                 // or cancellation still records that bytes may have reached the
                 // broker.
-                for key in &taking {
-                    if let Some(batch) = self.pending.get_mut(key).and_then(|q| q.get_mut(round)) {
+                for (topic, partition) in &taking {
+                    if let Some(batch) = self
+                        .pending_get_mut(topic, *partition)
+                        .and_then(|q| q.get_mut(round))
+                    {
                         batch.attempts = batch.attempts.saturating_add(1);
                     }
                 }
@@ -1646,10 +1728,7 @@ impl<T: Transport> Producer<T> {
 
         for (partition, recs) in by_partition {
             let batch = self.encode_for_iter(topic, partition, recs.len(), recs.into_iter())?;
-            self.pending
-                .entry((topic.to_owned(), partition))
-                .or_default()
-                .push_back(batch);
+            self.push_pending(topic, partition, batch);
         }
         let written = self.flush().await?;
         Ok(written
@@ -1739,22 +1818,25 @@ impl<T: Transport> Producer<T> {
     /// One request carrying every partition this broker leads, taking each
     /// one's `round`-th queued batch.
     fn produce_request(&self, keys: &[(String, i32)], round: usize) -> ProduceRequest {
-        let mut by_topic: BTreeMap<String, Vec<PartitionProduceData>> = BTreeMap::new();
-        for key in keys {
-            let Some(batch) = self.pending.get(key).and_then(|queue| queue.get(round)) else {
+        let mut by_topic: BTreeMap<&str, Vec<PartitionProduceData>> = BTreeMap::new();
+        for (topic, partition) in keys {
+            let Some(batch) = self
+                .pending_get(topic, *partition)
+                .and_then(|queue| queue.get(round))
+            else {
                 continue;
             };
             let mut data = PartitionProduceData::default();
-            data.index = key.1;
+            data.index = *partition;
             data.records = Some(batch.bytes.clone());
-            by_topic.entry(key.0.clone()).or_default().push(data);
+            by_topic.entry(topic.as_str()).or_default().push(data);
         }
 
         let topic_data: Vec<TopicProduceData> = by_topic
             .into_iter()
             .map(|(name, partition_data)| {
                 let mut data = TopicProduceData::default();
-                data.name = TopicName(StrBytes::from_string(name));
+                data.name = TopicName(StrBytes::from_string(name.to_owned()));
                 data.partition_data = partition_data;
                 data
             })

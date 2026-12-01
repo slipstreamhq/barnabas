@@ -111,8 +111,6 @@ pub enum ProducerError {
     Fatal,
 }
 
-type PartitionKey = (String, i32);
-
 /// The producer's rules, with no IO attached.
 #[derive(Debug, Default)]
 pub struct ProducerState {
@@ -121,12 +119,13 @@ pub struct ProducerState {
     /// When `txn == TxnState::Ending`, which end operation (`commit` vs `abort`)
     /// was started so an ambiguous failure can be retried idempotently.
     ending_committed: Option<bool>,
-    /// Next unused sequence per partition. **Not** cleared per transaction —
-    /// see rule 1.
-    sequences: HashMap<PartitionKey, i32>,
+    /// Next unused sequence per topic and partition (nested so hot lookups and
+    /// increments do not allocate `topic.to_owned()`). **Not** cleared per
+    /// transaction — see rule 1.
+    sequences: HashMap<String, HashMap<i32, i32>>,
     /// Partitions added to the *current* transaction, so enrollment is sent
     /// once rather than per batch.
-    enrolled: HashSet<PartitionKey>,
+    enrolled: HashMap<String, HashSet<i32>>,
     /// Whether this producer is transactional at all. A plain idempotent
     /// producer keeps the sequence rules and skips the transaction ones.
     transactional: bool,
@@ -232,12 +231,21 @@ impl ProducerState {
     pub fn needs_enrollment(&self, topic: &str, partition: i32) -> bool {
         self.transactional
             && self.txn == TxnState::InTransaction
-            && !self.enrolled.contains(&(topic.to_owned(), partition))
+            && !self
+                .enrolled
+                .get(topic)
+                .is_some_and(|parts| parts.contains(&partition))
     }
 
     /// Record a successful `AddPartitionsToTxn`.
     pub fn on_enrolled(&mut self, topic: &str, partition: i32) {
-        self.enrolled.insert((topic.to_owned(), partition));
+        if let Some(parts) = self.enrolled.get_mut(topic) {
+            parts.insert(partition);
+        } else {
+            let mut parts = HashSet::new();
+            parts.insert(partition);
+            self.enrolled.insert(topic.to_owned(), parts);
+        }
     }
 
     /// Reserve `count` sequence numbers for a batch.
@@ -264,17 +272,23 @@ impl ProducerState {
             if self.txn != TxnState::InTransaction {
                 return Err(ProducerError::NoTransaction);
             }
-            if !self.enrolled.contains(&(topic.to_owned(), partition)) {
+            if !self
+                .enrolled
+                .get(topic)
+                .is_some_and(|parts| parts.contains(&partition))
+            {
                 return Err(ProducerError::NotEnrolled {
                     topic: topic.to_owned(),
                     partition,
                 });
             }
         }
-        let next = self
-            .sequences
-            .entry((topic.to_owned(), partition))
-            .or_insert(0);
+        let parts = if let Some(existing) = self.sequences.get_mut(topic) {
+            existing
+        } else {
+            self.sequences.entry(topic.to_owned()).or_default()
+        };
+        let next = parts.entry(partition).or_insert(0);
         let base = *next;
         *next = next_seq(base, count);
         Ok(SequenceRange { base, count })
@@ -285,8 +299,14 @@ impl ProducerState {
     /// Valid **only** when discarding batches that were never transmitted on the
     /// wire (e.g. `enqueue` followed by `abort_transaction` without ever sending).
     pub fn rewind_unsent(&mut self, topic: &str, partition: i32, base: i32) {
-        self.sequences
-            .insert((topic.to_owned(), partition), base & 0x7fff_ffff);
+        let masked = base & 0x7fff_ffff;
+        if let Some(parts) = self.sequences.get_mut(topic) {
+            parts.insert(partition, masked);
+        } else {
+            let mut parts = HashMap::new();
+            parts.insert(partition, masked);
+            self.sequences.insert(topic.to_owned(), parts);
+        }
     }
 
     /// The next sequence this partition would allocate. For assertions and
@@ -294,7 +314,8 @@ impl ProducerState {
     #[must_use]
     pub fn next_sequence(&self, topic: &str, partition: i32) -> i32 {
         self.sequences
-            .get(&(topic.to_owned(), partition))
+            .get(topic)
+            .and_then(|parts| parts.get(&partition))
             .copied()
             .unwrap_or(0)
     }
@@ -642,7 +663,7 @@ mod tests {
         assert!(p.allocate("t", 0, -5).is_err(), "negative count must fail");
         assert_eq!(p.next_sequence("t", 0), 0);
 
-        p.sequences.insert(("t".to_owned(), 0), i32::MAX - 1);
+        p.rewind_unsent("t", 0, i32::MAX - 1);
         let range = p.allocate("t", 0, 3).expect("wraparound allocate");
         assert_eq!(
             range,

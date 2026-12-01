@@ -125,6 +125,9 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor>
             isolation: IsolationLevel::ReadCommitted,
             credentials: None,
             max_wait: None,
+            max_partition_bytes: None,
+            max_response_bytes: None,
+            min_bytes: None,
             prefetch: None,
             incremental: None,
             assignments: Vec::new(),
@@ -146,6 +149,9 @@ pub struct ConsumerReady<
     isolation: IsolationLevel,
     credentials: Option<Credentials>,
     max_wait: Option<Duration>,
+    max_partition_bytes: Option<i32>,
+    max_response_bytes: Option<i32>,
+    min_bytes: Option<i32>,
     prefetch: Option<bool>,
     incremental: Option<bool>,
     assignments: Vec<(String, i32, StartOffset)>,
@@ -230,6 +236,30 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor> Consumer
         self
     }
 
+    /// Maximum bytes returned per partition in a single `Fetch` response
+    /// (`max.partition.fetch.bytes`). Defaults to 10 MiB.
+    #[must_use]
+    pub fn max_partition_bytes(mut self, bytes: i32) -> Self {
+        self.max_partition_bytes = Some(bytes);
+        self
+    }
+
+    /// Maximum total bytes returned across all partitions in a single `Fetch`
+    /// response (`fetch.max.bytes`). Defaults to 64 MiB.
+    #[must_use]
+    pub fn max_response_bytes(mut self, bytes: i32) -> Self {
+        self.max_response_bytes = Some(bytes);
+        self
+    }
+
+    /// Minimum bytes the broker should accumulate before answering a `Fetch`
+    /// (`fetch.min.bytes`). Defaults to `1`.
+    #[must_use]
+    pub fn min_bytes(mut self, bytes: i32) -> Self {
+        self.min_bytes = Some(bytes);
+        self
+    }
+
     /// Keep a fetch permanently in flight, so the broker is already working
     /// while the caller processes the last batch. On by default.
     #[must_use]
@@ -265,6 +295,15 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor> Consumer
         // and it should use the settings the caller asked for.
         if let Some(max_wait) = self.max_wait {
             consumer.set_max_wait(max_wait);
+        }
+        if let Some(bytes) = self.max_partition_bytes {
+            consumer.set_max_partition_bytes(bytes);
+        }
+        if let Some(bytes) = self.max_response_bytes {
+            consumer.set_max_response_bytes(bytes);
+        }
+        if let Some(bytes) = self.min_bytes {
+            consumer.set_min_bytes(bytes);
         }
         if let Some(prefetch) = self.prefetch {
             consumer.set_prefetch(prefetch);
