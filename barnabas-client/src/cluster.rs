@@ -616,6 +616,13 @@ impl<T: Transport> Cluster<T> {
         self.conns.remove(addr);
     }
 
+    /// Evict every pooled connection that still has requests in flight (used to
+    /// recover cleanly if a pipelined multi-broker window was dropped/cancelled
+    /// before its responses were collected).
+    pub(crate) fn evict_busy_connections(&mut self) {
+        self.conns.retain(|_, broker| broker.in_flight() == 0);
+    }
+
     /// Write a request to `addr` and leave it outstanding.
     ///
     /// Reconnects once if an **idle** pooled connection turns out to be dead.
