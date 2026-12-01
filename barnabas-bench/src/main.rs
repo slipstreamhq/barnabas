@@ -161,13 +161,14 @@ fn brokers() -> Vec<String> {
 
 /// Which sections to run, as a comma-separated list in `BARNABAS_CELLS`
 /// (`decode`, `encode`, `produce`, `latency`, `cores`, `consume`,
-/// `compression`, `e2e`, `pipeline`, `idle`, `soak`).
-/// Everything except `soak` by default. A single cell takes seconds; the whole
-/// matrix takes minutes, and re-measuring one of them should not cost the others.
+/// `fetch_budget`, `compression`, `e2e`, `pipeline`, `idle`, `soak`).
+/// Everything except `soak` and `fetch_budget` by default. A single cell takes
+/// seconds; the whole matrix takes minutes, and re-measuring one of them should
+/// not cost the others.
 fn want(section: &str) -> bool {
     match std::env::var("BARNABAS_CELLS") {
         Ok(list) => list.split(',').any(|s| s.trim() == section),
-        Err(_) => section != "soak",
+        Err(_) => !matches!(section, "soak" | "fetch_budget"),
     }
 }
 
@@ -416,6 +417,9 @@ enum ConsumeMode {
     /// Exact original harness loop: counts `ConsumerRecords::len()` without
     /// materialising record values. Kept for continuity with `PERF.md`.
     BatchLen,
+    /// Iterates every `RecordRef` and borrows `rec.value_bytes()` (`&[u8]`)
+    /// without incrementing the batch buffer's atomic refcount.
+    ReadValueBytes,
     /// Iterates every `RecordRef` and calls `rec.value()` (materialising the
     /// `Bytes` slice for every record), so payload materialisation is honestly
     /// inside the measurement.
@@ -428,6 +432,7 @@ async fn consume_inner<T: Transport>(
     topic: &str,
     expect: usize,
     mode: ConsumeMode,
+    max_response_bytes: Option<i32>,
 ) -> Duration {
     // **One consumer for every partition.** All eight travel in one
     // Fetch to the broker that leads them, over one connection.
@@ -446,6 +451,9 @@ async fn consume_inner<T: Transport>(
             .expect("assign");
     }
     consumer.set_max_wait(Duration::from_millis(100));
+    if let Some(budget) = max_response_bytes {
+        consumer.set_max_response_bytes(budget);
+    }
 
     let start = Instant::now();
     let mut seen = 0usize;
@@ -455,6 +463,19 @@ async fn consume_inner<T: Transport>(
         let groups = consumer.poll().await.expect("fetch");
         let got: usize = match mode {
             ConsumeMode::BatchLen => groups.iter().map(ConsumerRecords::len).sum(),
+            ConsumeMode::ReadValueBytes => {
+                let mut count = 0usize;
+                for group in &groups {
+                    for rec in group.iter() {
+                        if let Some(v) = rec.value_bytes() {
+                            total_bytes += v.len();
+                            std::hint::black_box(v);
+                        }
+                        count += 1;
+                    }
+                }
+                count
+            }
             ConsumeMode::ReadValues => {
                 let mut count = 0usize;
                 for group in &groups {
@@ -489,7 +510,13 @@ async fn consume_inner<T: Transport>(
     start.elapsed()
 }
 
-fn barnabas_consume(rt: RuntimeKind, topic: &str, expect: usize, mode: ConsumeMode) -> Duration {
+fn barnabas_consume_with_budget(
+    rt: RuntimeKind,
+    topic: &str,
+    expect: usize,
+    mode: ConsumeMode,
+    max_response_bytes: Option<i32>,
+) -> Duration {
     match rt {
         RuntimeKind::Glommio => run_glommio(consume_inner(
             barnabas_glommio::Glommio,
@@ -497,6 +524,7 @@ fn barnabas_consume(rt: RuntimeKind, topic: &str, expect: usize, mode: ConsumeMo
             topic,
             expect,
             mode,
+            max_response_bytes,
         )),
         RuntimeKind::Tokio => run_tokio(consume_inner(
             barnabas_tokio::Tokio,
@@ -504,8 +532,13 @@ fn barnabas_consume(rt: RuntimeKind, topic: &str, expect: usize, mode: ConsumeMo
             topic,
             expect,
             mode,
+            max_response_bytes,
         )),
     }
+}
+
+fn barnabas_consume(rt: RuntimeKind, topic: &str, expect: usize, mode: ConsumeMode) -> Duration {
+    barnabas_consume_with_budget(rt, topic, expect, mode, None)
 }
 
 /// **One consumer per partition**, the shape this client deliberately replaced.
@@ -1527,6 +1560,26 @@ fn decode_cell() {
             .expect("handled")
     });
     time(
+        "  decode_lean + value_bytes (&[u8])",
+        ITERATIONS,
+        COUNT,
+        || {
+            let batches = barnabas_core::records::decode_lean(&batch)
+                .expect("decode_lean")
+                .expect("handled");
+            let mut total = 0usize;
+            for b in &batches {
+                for r in &b.records {
+                    if let Some(v) = b.value_bytes(r) {
+                        total += v.len();
+                        std::hint::black_box(v);
+                    }
+                }
+            }
+            total
+        },
+    );
+    time(
         "  decode_lean + read values (Bytes)",
         ITERATIONS,
         COUNT,
@@ -1623,6 +1676,8 @@ fn decode_cell() {
     // Compressed decode across all codecs on realistic 1 KiB mixed payload.
     const COMP_ITERS: usize = 100;
     let mixed = payload_mixed(1_024);
+    let prod_mixed = make_producer_records(COUNT, &mixed);
+    let mut lean_enc = barnabas_core::records::BatchEncoder::new();
     let raw_bytes = COUNT * 1_024;
     println!(
         "\ndecode compressed in isolation: {COUNT} records x 1 KiB mixed payload ({raw_bytes} B raw)\n"
@@ -1634,22 +1689,56 @@ fn decode_cell() {
         (CompressionCodec::Lz4, "lz4"),
         (CompressionCodec::Zstd, "zstd"),
     ] {
-        let wire = encoded_batch_with(COUNT, &mixed, codec);
-        let pct = wire.len() as f64 / raw_bytes as f64 * 100.0;
-        let label = format!("decode_lean [{name:<6} {:>7} B {pct:>4.1}%]", wire.len());
-        time_with_mb(&label, COMP_ITERS, COUNT, raw_bytes, || {
-            barnabas_core::records::decode_lean(&wire)
+        let wire_kp = encoded_batch_with(COUNT, &mixed, codec);
+        let pct_kp = wire_kp.len() as f64 / raw_bytes as f64 * 100.0;
+        let label_kp = format!(
+            "decode_lean/kp [{name:<6} {:>7} B {pct_kp:>4.1}%]",
+            wire_kp.len()
+        );
+        time_with_mb(&label_kp, COMP_ITERS, COUNT, raw_bytes, || {
+            barnabas_core::records::decode_lean(&wire_kp)
+                .expect("decode_lean")
+                .expect("handled")
+        });
+
+        let wire_lean = lean_enc
+            .encode_iter(
+                prod_mixed
+                    .iter()
+                    .map(|r| barnabas_core::records::RecordInput {
+                        key: r.key.as_deref(),
+                        value: r.value.as_deref(),
+                        timestamp: 1_700_000_000_000,
+                        headers: &[],
+                    }),
+                barnabas_core::records::BatchMeta {
+                    producer_id: 1,
+                    producer_epoch: 0,
+                    base_sequence: 0,
+                    transactional: false,
+                    compression: codec,
+                },
+            )
+            .expect("BatchEncoder::encode_iter");
+        let pct_lean = wire_lean.len() as f64 / raw_bytes as f64 * 100.0;
+        let label_lean = format!(
+            "decode_lean/be [{name:<6} {:>7} B {pct_lean:>4.1}%]",
+            wire_lean.len()
+        );
+        time_with_mb(&label_lean, COMP_ITERS, COUNT, raw_bytes, || {
+            barnabas_core::records::decode_lean(&wire_lean)
                 .expect("decode_lean")
                 .expect("handled")
         });
     }
 }
 
-/// Offline batch-encode microbenchmark: isolates `Producer::encode_batch` cost
-/// (`Vec<ProducerRecord>` -> `Vec<kafka_protocol::records::Record>` ->
-/// `RecordBatchEncoder::encode`) and compression codec throughput (especially
-/// LZ4 vs snappy/zstd/gzip) with zero broker or socket noise.
+/// Offline batch-encode microbenchmark: compares production
+/// `barnabas_core::records::BatchEncoder` against the old `kafka-protocol`
+/// `RecordBatchEncoder` path across plain 128 B batches and all 5 compression
+/// codecs with zero broker or socket noise.
 fn encode_cell() {
+    use barnabas_core::records::{BatchEncoder, BatchMeta, RecordInput};
     use kafka_protocol::records::{Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType};
 
     const COUNT: usize = 1_000;
@@ -1666,8 +1755,8 @@ fn encode_cell() {
         encoded_128.len()
     );
 
-    // Exact reproduction of `barnabas_client::Producer::encode_batch`.
-    let encode_like_producer = |records: &[ProducerRecord], compression: CompressionCodec| {
+    // Pre-Phase 3 baseline: `Vec<Record>` + `kafka_protocol::RecordBatchEncoder`.
+    let encode_kafka_protocol = |records: &[ProducerRecord], compression: CompressionCodec| {
         let now = 1_700_000_000_000i64;
         let encoded: Vec<Record> = records
             .iter()
@@ -1700,12 +1789,47 @@ fn encode_cell() {
         buf.freeze()
     };
 
+    let mut batch_encoder = BatchEncoder::new();
+    let encode_lean_batch =
+        |enc: &mut BatchEncoder, records: &[ProducerRecord], compression: CompressionCodec| {
+            let now = 1_700_000_000_000i64;
+            enc.encode_iter(
+                records.iter().map(|r| RecordInput {
+                    key: r.key.as_deref(),
+                    value: r.value.as_deref(),
+                    timestamp: r.timestamp.unwrap_or(now),
+                    headers: &[],
+                }),
+                BatchMeta {
+                    producer_id: 1,
+                    producer_epoch: 0,
+                    base_sequence: 0,
+                    transactional: false,
+                    compression,
+                },
+            )
+            .expect("BatchEncoder::encode_iter")
+        };
+
     time_with_mb(
-        "Producer::encode_batch equiv (128B)",
+        "BatchEncoder::encode_iter (128B)",
         ITERATIONS,
         COUNT,
         raw_128,
-        || encode_like_producer(&prod_records_128, CompressionCodec::None),
+        || {
+            encode_lean_batch(
+                &mut batch_encoder,
+                &prod_records_128,
+                CompressionCodec::None,
+            )
+        },
+    );
+    time_with_mb(
+        "kafka-protocol full equiv (128B)",
+        ITERATIONS,
+        COUNT,
+        raw_128,
+        || encode_kafka_protocol(&prod_records_128, CompressionCodec::None),
     );
     time_with_mb(
         "  build Vec<Record> only",
@@ -1765,7 +1889,6 @@ fn encode_cell() {
     const COMP_ITERS: usize = 60;
     let mixed = payload_mixed(1_024);
     let prod_records_1k = make_producer_records(COUNT, &mixed);
-    let proto_records_1k = make_protocol_records(COUNT, &mixed);
     let raw_1k = COUNT * 1_024;
     println!(
         "\nencode compressed in isolation: {COUNT} records x 1 KiB mixed payload ({raw_1k} B raw)\n"
@@ -1778,25 +1901,24 @@ fn encode_cell() {
         (CompressionCodec::Lz4, "lz4"),
         (CompressionCodec::Zstd, "zstd"),
     ] {
-        let sample = encode_like_producer(&prod_records_1k, codec);
-        let pct = sample.len() as f64 / raw_1k as f64 * 100.0;
-        let full_label = format!("full  [{name:<6} {:>7} B {pct:>4.1}%]", sample.len());
-        time_with_mb(&full_label, COMP_ITERS, COUNT, raw_1k, || {
-            encode_like_producer(&prod_records_1k, codec)
+        let sample_lean = encode_lean_batch(&mut batch_encoder, &prod_records_1k, codec);
+        let pct_lean = sample_lean.len() as f64 / raw_1k as f64 * 100.0;
+        let lean_label = format!(
+            "BatchEncoder [{name:<6} {:>7} B {pct_lean:>4.1}%]",
+            sample_lean.len()
+        );
+        time_with_mb(&lean_label, COMP_ITERS, COUNT, raw_1k, || {
+            encode_lean_batch(&mut batch_encoder, &prod_records_1k, codec)
         });
-        let enc_label = format!("  enc [{name:<6} pre-built Records]");
-        time_with_mb(&enc_label, COMP_ITERS, COUNT, raw_1k, || {
-            let mut buf = bytes::BytesMut::new();
-            RecordBatchEncoder::encode(
-                &mut buf,
-                proto_records_1k.iter(),
-                &RecordEncodeOptions {
-                    version: 2,
-                    compression: codec,
-                },
-            )
-            .expect("encode");
-            buf.freeze()
+
+        let sample_kp = encode_kafka_protocol(&prod_records_1k, codec);
+        let pct_kp = sample_kp.len() as f64 / raw_1k as f64 * 100.0;
+        let kp_label = format!(
+            "  kafka-proto [{name:<6} {:>7} B {pct_kp:>4.1}%]",
+            sample_kp.len()
+        );
+        time_with_mb(&kp_label, COMP_ITERS, COUNT, raw_1k, || {
+            encode_kafka_protocol(&prod_records_1k, codec)
         });
     }
 }
@@ -2222,7 +2344,43 @@ fn main() {
             fmt_ratio(glommio_len, tokio_len),
         );
 
-        // Mode 2: honest payload read (`group.iter()` + `rec.value()`).
+        // Mode 2: zero-refcount borrowed payload read (`group.iter()` + `rec.value_bytes()`).
+        let glommio_slice = if rt_mode.glommio() {
+            let t = topic("kbg");
+            create_topic(&t);
+            barnabas_produce(seed_rt, &t, &cell);
+            Some(cell.rate(barnabas_consume(
+                RuntimeKind::Glommio,
+                &t,
+                cell.records,
+                ConsumeMode::ReadValueBytes,
+            )))
+        } else {
+            None
+        };
+        let tokio_slice = if rt_mode.tokio() {
+            let t = topic("kbt");
+            create_topic(&t);
+            barnabas_produce(seed_rt, &t, &cell);
+            Some(cell.rate(barnabas_consume(
+                RuntimeKind::Tokio,
+                &t,
+                cell.records,
+                ConsumeMode::ReadValueBytes,
+            )))
+        } else {
+            None
+        };
+        println!(
+            "read values (&[u8], 0-ref)  {} {} {} {}  {}",
+            fmt_rate(glommio_slice),
+            fmt_rate(tokio_slice),
+            fmt_rate(rdkafka_rate),
+            fmt_rate(rskafka_rate),
+            fmt_ratio(glommio_slice, tokio_slice),
+        );
+
+        // Mode 3: owned `Bytes` payload read (`group.iter()` + `rec.value()`).
         let glommio_val = if rt_mode.glommio() {
             let t = topic("kvg");
             create_topic(&t);
@@ -2628,6 +2786,70 @@ fn main() {
             fmt_ratio(t_inc, t_full),
             fmt_ratio(g_inc, t_inc),
         );
+    }
+
+    // ── fetch_budget sweep ──────────────────────────────────────────────────
+    if want("fetch_budget") {
+        println!(
+            "\nfetch_budget sweep (128 B, value_bytes)  glommio        tokio  glom/tok      VmRSS      VmHWM"
+        );
+        let cell = Cell {
+            batch: 1_000,
+            value_bytes: 128,
+            records: consume_records(),
+        };
+        let seed_rt = if rt_mode.glommio() {
+            RuntimeKind::Glommio
+        } else {
+            RuntimeKind::Tokio
+        };
+        let budgets_mib: Vec<i32> = std::env::var("BARNABAS_FETCH_BUDGET_MIB")
+            .ok()
+            .and_then(|s| {
+                s.split(',')
+                    .map(|p| p.trim().parse::<i32>().ok())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_else(|| vec![4, 8, 16, 32, 64]);
+
+        let sweep_topic = topic("fb");
+        create_topic(&sweep_topic);
+        barnabas_produce(seed_rt, &sweep_topic, &cell);
+
+        for mib in budgets_mib {
+            let bytes = mib * 1024 * 1024;
+            let glommio = if rt_mode.glommio() {
+                Some(cell.rate(barnabas_consume_with_budget(
+                    RuntimeKind::Glommio,
+                    &sweep_topic,
+                    cell.records,
+                    ConsumeMode::ReadValueBytes,
+                    Some(bytes),
+                )))
+            } else {
+                None
+            };
+            let tokio = if rt_mode.tokio() {
+                Some(cell.rate(barnabas_consume_with_budget(
+                    RuntimeKind::Tokio,
+                    &sweep_topic,
+                    cell.records,
+                    ConsumeMode::ReadValueBytes,
+                    Some(bytes),
+                )))
+            } else {
+                None
+            };
+            println!(
+                "max_response_bytes = {:>2} MiB   {} {}  {}  {:>6} KiB {:>6} KiB",
+                mib,
+                fmt_rate(glommio),
+                fmt_rate(tokio),
+                fmt_ratio(glommio, tokio),
+                rss_kib(),
+                peak_rss_kib(),
+            );
+        }
     }
 
     // ── soak ────────────────────────────────────────────────────────────────
