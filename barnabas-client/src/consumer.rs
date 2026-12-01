@@ -1106,6 +1106,9 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
     /// Seek one partition. The caller owns its offsets, so this is how a
     /// restored checkpoint is applied.
     pub fn seek_to(&mut self, topic: &str, partition: i32, offset: i64) {
+        if !self.positions.contains_key(topic) {
+            self.next_metadata_check = None;
+        }
         self.set_position(topic, partition, offset);
         self.generation += 1;
     }

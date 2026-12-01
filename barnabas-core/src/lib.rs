@@ -156,6 +156,26 @@ impl ErrorCode {
         )
     }
 
+    /// Whether this retriable produce error guarantees the broker rejected the
+    /// batch *before* appending it to the partition log.
+    ///
+    /// Distinct from ambiguous-append errors (`REQUEST_TIMED_OUT`,
+    /// `NOT_ENOUGH_REPLICAS_AFTER_APPEND`) where the broker may have persisted
+    /// the batch locally before failing.
+    #[must_use]
+    pub fn is_definite_non_append(self) -> bool {
+        matches!(
+            self,
+            Self::UNKNOWN_TOPIC_OR_PARTITION
+                | Self::LEADER_NOT_AVAILABLE
+                | Self::NOT_LEADER_OR_FOLLOWER
+                | Self::FENCED_LEADER_EPOCH
+                | Self::UNKNOWN_LEADER_EPOCH
+                | Self::NOT_ENOUGH_REPLICAS
+                | Self::CONCURRENT_TRANSACTIONS
+        )
+    }
+
     /// How to react.
     ///
     /// Unknown codes are [`Disposition::Fatal`] on purpose. Guessing "probably

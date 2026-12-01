@@ -1205,14 +1205,18 @@ where
         let hdr_count_i32 = i32::try_from(r.headers.len())
             .map_err(|_| Error::Codec("header count exceeds i32::MAX".to_owned()))?;
 
-        let mut body_len = 1usize
-            + varint_len_i64(ts_delta)
-            + varint_len_i32(off_delta)
-            + varint_len_i32(key_len_i32)
-            + r.key.map_or(0, <[u8]>::len)
-            + varint_len_i32(val_len_i32)
-            + r.value.map_or(0, <[u8]>::len)
-            + varint_len_i32(hdr_count_i32);
+        let add_len = |acc: usize, n: usize| -> Result<usize> {
+            acc.checked_add(n)
+                .ok_or_else(|| Error::Codec("record length exceeds usize::MAX".to_owned()))
+        };
+        let mut body_len = 1usize;
+        body_len = add_len(body_len, varint_len_i64(ts_delta))?;
+        body_len = add_len(body_len, varint_len_i32(off_delta))?;
+        body_len = add_len(body_len, varint_len_i32(key_len_i32))?;
+        body_len = add_len(body_len, r.key.map_or(0, <[u8]>::len))?;
+        body_len = add_len(body_len, varint_len_i32(val_len_i32))?;
+        body_len = add_len(body_len, r.value.map_or(0, <[u8]>::len))?;
+        body_len = add_len(body_len, varint_len_i32(hdr_count_i32))?;
 
         for (hk, hv) in r.headers {
             let hk_len = i32::try_from(hk.len())
@@ -1222,10 +1226,10 @@ where
                     .map_err(|_| Error::Codec("header value exceeds i32::MAX".to_owned()))?,
                 None => -1,
             };
-            body_len += varint_len_i32(hk_len)
-                + hk.len()
-                + varint_len_i32(hv_len)
-                + hv.map_or(0, <[u8]>::len);
+            body_len = add_len(body_len, varint_len_i32(hk_len))?;
+            body_len = add_len(body_len, hk.len())?;
+            body_len = add_len(body_len, varint_len_i32(hv_len))?;
+            body_len = add_len(body_len, hv.map_or(0, <[u8]>::len))?;
         }
 
         let body_len_i32 = i32::try_from(body_len)
@@ -1304,8 +1308,7 @@ pub fn filter_batches(
                 all_pass = false;
                 break;
             }
-            let last = batch.records[batch.records.len() - 1].offset;
-            next_offset = next_offset.max(last.saturating_add(1));
+            next_offset = next_offset.max(batch.max_offset.saturating_add(1));
         }
         if all_pass {
             return (batches, next_offset);

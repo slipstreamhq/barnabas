@@ -126,6 +126,12 @@ pub struct ProducerState {
     /// Partitions added to the *current* transaction, so enrollment is sent
     /// once rather than per batch.
     enrolled: HashMap<String, HashSet<i32>>,
+    /// Partitions for which the broker has acknowledged at least one batch
+    /// under the current `(producer_id, epoch)`. Until established, Apache
+    /// Kafka 3.9+ has an empty `ProducerStateEntry` and will accept any initial
+    /// `baseSequence` out of order if batch 0 fails mid-pipeline; callers must
+    /// keep unestablished partitions at 1 batch in flight.
+    established: HashMap<String, HashSet<i32>>,
     /// Whether this producer is transactional at all. A plain idempotent
     /// producer keeps the sequence rules and skips the transaction ones.
     transactional: bool,
@@ -182,6 +188,7 @@ impl ProducerState {
         self.identity = Some(identity);
         if epoch_changed {
             self.sequences.clear();
+            self.established.clear();
         }
         self.enrolled.clear();
         self.ending_committed = None;
@@ -245,6 +252,43 @@ impl ProducerState {
             let mut parts = HashSet::new();
             parts.insert(partition);
             self.enrolled.insert(topic.to_owned(), parts);
+        }
+    }
+
+    /// Whether the broker has acknowledged at least one batch on
+    /// `(topic, partition)` under the current `(producer_id, epoch)`.
+    ///
+    /// Persists across transactions (like sequences) and resets on an epoch
+    /// change. While `false`, callers must limit this partition to 1 batch in
+    /// flight so a transient error on batch 0 cannot allow batch 1 to initialize
+    /// an empty broker `ProducerStateEntry` out of order.
+    #[must_use]
+    pub fn is_established(&self, topic: &str, partition: i32) -> bool {
+        self.established
+            .get(topic)
+            .is_some_and(|parts| parts.contains(&partition))
+    }
+
+    /// Record that the broker acknowledged a batch for `(topic, partition)`,
+    /// establishing its `ProducerStateEntry` for the current epoch.
+    pub fn on_established(&mut self, topic: &str, partition: i32) {
+        if let Some(parts) = self.established.get_mut(topic) {
+            parts.insert(partition);
+        } else {
+            let mut parts = HashSet::new();
+            parts.insert(partition);
+            self.established.insert(topic.to_owned(), parts);
+        }
+    }
+
+    /// Forget that `(topic, partition)` has an established broker-side
+    /// `ProducerStateEntry` (e.g. on leadership failover / metadata invalidation).
+    pub fn clear_established(&mut self, topic: &str, partition: i32) {
+        if let Some(parts) = self.established.get_mut(topic) {
+            parts.remove(&partition);
+            if parts.is_empty() {
+                self.established.remove(topic);
+            }
         }
     }
 
@@ -703,5 +747,37 @@ mod tests {
         );
         p.on_end_transaction();
         assert_eq!(p.state(), TxnState::Ready);
+    }
+
+    /// Regression test (#49): `established` persists across transactions for the
+    /// same `(id, epoch)` and resets when the producer epoch changes.
+    #[test]
+    fn established_persists_across_transactions_and_resets_on_epoch_change() {
+        let mut p = enrolled_in_transaction();
+        assert!(!p.is_established("t", 0));
+        p.on_established("t", 0);
+        assert!(p.is_established("t", 0));
+        assert!(!p.is_established("t", 1));
+
+        // Persists across transaction commit and next begin_transaction.
+        p.begin_end_transaction(true).unwrap();
+        p.on_end_transaction();
+        p.begin_transaction().unwrap();
+        assert!(p.is_established("t", 0));
+
+        // Persists on re-init with same identity.
+        p.on_init_producer_id(ProducerIdentity { id: 7, epoch: 0 });
+        assert!(p.is_established("t", 0));
+
+        // Resets on epoch bump.
+        p.on_init_producer_id(ProducerIdentity { id: 7, epoch: 1 });
+        assert!(!p.is_established("t", 0));
+
+        // Per-partition clear_established resets only the targeted partition.
+        p.on_established("t", 0);
+        p.on_established("t", 1);
+        p.clear_established("t", 0);
+        assert!(!p.is_established("t", 0));
+        assert!(p.is_established("t", 1));
     }
 }

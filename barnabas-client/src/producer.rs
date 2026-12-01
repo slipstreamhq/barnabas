@@ -1417,15 +1417,16 @@ impl<T: Transport> Producer<T> {
             let (outcomes, transport_error) = self.collect_window(&rounds).await;
             self.in_window = false;
 
-            // `failed_at[p]` is the earliest round that failed for `p`;
-            // everything at or after it stays queued.
-            let mut failed_at: BTreeMap<(String, i32), usize> = BTreeMap::new();
+            // `failed_at[p]` is `(earliest_round, definite_non_append)` for `p`;
+            // everything at or after `earliest_round` stays queued.
+            let mut failed_at: BTreeMap<(String, i32), (usize, bool)> = BTreeMap::new();
+            let mut refreshed_partitions: Vec<(String, i32)> = Vec::new();
             let mut needs_refresh = false;
             for (round, results) in outcomes.iter().enumerate() {
                 for (key, outcome) in results {
                     match outcome {
                         PartitionOutcome::TransportFailed => {
-                            failed_at.entry(key.clone()).or_insert(round);
+                            failed_at.entry(key.clone()).or_insert((round, false));
                         }
                         PartitionOutcome::Broker(code) => {
                             // Never mask producer-fencing codes behind an
@@ -1439,10 +1440,26 @@ impl<T: Transport> Producer<T> {
                                     disposition: code.disposition(),
                                 });
                             }
+                            let earlier = failed_at.get(key).copied();
                             if code.is_ok() {
+                                // Defense-in-depth (#49): if an earlier round on
+                                // this partition was *definitely* rejected
+                                // without appending (e.g. NOT_LEADER /
+                                // UNKNOWN_TOPIC_OR_PARTITION) yet this later
+                                // round succeeded, the broker accepted a batch
+                                // out of sequence onto an empty state entry,
+                                // creating an unrecoverable sequence gap.
+                                if matches!(earlier, Some((_, true))) {
+                                    self.offsets.clear();
+                                    self.state.fence();
+                                    return Err(Error::Broker {
+                                        op: "Produce",
+                                        code: ErrorCode::OUT_OF_ORDER_SEQUENCE_NUMBER.0,
+                                        disposition: Disposition::Fatal,
+                                    });
+                                }
                                 continue;
                             }
-                            let earlier = failed_at.get(key).copied();
                             if earlier.is_some() {
                                 // Already broken for this partition. Whatever
                                 // this round says — almost always
@@ -1468,6 +1485,7 @@ impl<T: Transport> Producer<T> {
                                 Disposition::RefreshMetadata => {
                                     let (topic, partition) = key;
                                     self.cluster.invalidate(topic, *partition);
+                                    refreshed_partitions.push(key.clone());
                                     needs_refresh = true;
                                 }
                                 Disposition::Retry => {}
@@ -1486,7 +1504,19 @@ impl<T: Transport> Producer<T> {
                                     });
                                 }
                             }
-                            failed_at.insert(key.clone(), round);
+                            // Only treat a non-append error as proving the batch
+                            // is absent from the broker log on its FIRST wire
+                            // attempt (`attempts < 2`); a retried batch
+                            // (`attempts >= 2`) may already have persisted
+                            // during an earlier ambiguous drop/timeout (#57).
+                            let first_attempt = self
+                                .pending_get(&key.0, key.1)
+                                .and_then(|q| q.get(round))
+                                .is_some_and(|b| b.attempts < 2);
+                            failed_at.insert(
+                                key.clone(),
+                                (round, code.is_definite_non_append() && first_attempt),
+                            );
                         }
                     }
                 }
@@ -1497,12 +1527,13 @@ impl<T: Transport> Producer<T> {
             let mut retired = 0usize;
             for (round, results) in outcomes.iter().enumerate() {
                 for (key, _) in results {
-                    if failed_at.get(key).is_some_and(|first| round >= *first) {
+                    if failed_at.get(key).is_some_and(|(first, _)| round >= *first) {
                         continue;
                     }
                     if let Some(queue) = self.pending_get_mut(&key.0, key.1) {
                         if queue.pop_front().is_some() {
                             retired += 1;
+                            self.state.on_established(&key.0, key.1);
                             let offset = self
                                 .offsets
                                 .get(&(key.clone(), round))
@@ -1512,6 +1543,13 @@ impl<T: Transport> Producer<T> {
                         }
                     }
                 }
+            }
+            // Clear `established` AFTER prefix retirement so a partition whose
+            // round 0 succeeded on the old leader and whose round 1 hit
+            // `NOT_LEADER_OR_FOLLOWER` re-establishes on the new leader at 1
+            // batch in flight rather than pipelining into a mid-load replica.
+            for (topic, partition) in &refreshed_partitions {
+                self.state.clear_established(topic, *partition);
             }
             self.offsets.clear();
 
@@ -1553,15 +1591,30 @@ impl<T: Transport> Producer<T> {
         }
     }
 
-    /// How many rounds this window will have: the longest queue, capped.
+    /// Maximum batches this partition may pipeline in the current window:
+    /// `1` until the broker has acknowledged a batch for this partition under
+    /// the current epoch (creating its `ProducerStateEntry`), then
+    /// `self.max_in_flight`.
+    fn partition_window_cap(&self, topic: &str, partition: i32) -> usize {
+        if self.state.is_established(topic, partition) {
+            self.max_in_flight
+        } else {
+            1
+        }
+    }
+
+    /// How many rounds this window will have: the longest eligible queue, capped.
     fn window_depth(&self, by_broker: &BTreeMap<String, Vec<(String, i32)>>) -> usize {
         by_broker
             .values()
             .flatten()
-            .filter_map(|(topic, partition)| self.pending_get(topic, *partition).map(VecDeque::len))
+            .filter_map(|(topic, partition)| {
+                let cap = self.partition_window_cap(topic, *partition);
+                self.pending_get(topic, *partition)
+                    .map(|q| q.len().min(cap))
+            })
             .max()
             .unwrap_or(0)
-            .min(self.max_in_flight)
     }
 
     /// Write every round of the window without waiting for any of it.
@@ -1581,8 +1634,10 @@ impl<T: Transport> Producer<T> {
                 let taking: Vec<(String, i32)> = keys
                     .iter()
                     .filter(|(topic, partition)| {
-                        self.pending_get(topic, *partition)
-                            .is_some_and(|q| q.len() > round)
+                        round < self.partition_window_cap(topic, *partition)
+                            && self
+                                .pending_get(topic, *partition)
+                                .is_some_and(|q| q.len() > round)
                     })
                     .cloned()
                     .collect();

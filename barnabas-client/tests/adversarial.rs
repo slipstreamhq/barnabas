@@ -1170,24 +1170,29 @@ fn duplicate_sequence_on_first_attempt_still_fences() {
 /// of a window MUST NOT be masked behind an earlier round's error.
 #[test]
 fn fencing_after_earlier_round_error_is_not_masked() {
-    sim::start(vec![
-        Fault {
-            api: ApiKey::Produce,
-            code: 6, // NOT_LEADER_OR_FOLLOWER on round 0
-            times: 1,
-            after: 0,
-        },
-        Fault {
-            api: ApiKey::Produce,
-            code: 47, // PRODUCER_FENCED on round 1
-            times: 1,
-            after: 0,
-        },
-    ]);
+    sim::start(Vec::new());
 
     drive(async {
         let mut producer = transactional().await;
         producer.begin_transaction().expect("begin");
+        // Establish partition 0 first so the next two batches truly fly in the
+        // same pipelined window (round 0 + round 1).
+        producer
+            .send("t", 0, &records(1))
+            .await
+            .expect("establish p0");
+        sim::push_fault(Fault {
+            api: ApiKey::Produce,
+            code: 6, // NOT_LEADER_OR_FOLLOWER on round 0
+            times: 1,
+            after: 0,
+        });
+        sim::push_fault(Fault {
+            api: ApiKey::Produce,
+            code: 47, // INVALID_PRODUCER_EPOCH on round 1
+            times: 1,
+            after: 0,
+        });
         producer
             .enqueue("t", 0, &records(1))
             .await
@@ -2237,4 +2242,193 @@ fn consumer_tunable_fetch_budgets_propagate_to_wire() {
         j.fetch_budgets,
         vec![(42, 654_321, Some(123_456)), (99, 888_888, Some(222_222))]
     );
+}
+
+/// Regression test (#49): on a fresh partition with an empty broker
+/// `ProducerStateEntry`, Apache Kafka 3.9+ accepts any initial `baseSequence`.
+/// Gating unestablished partitions to 1 batch in flight prevents round 1
+/// (`seq = 1`) from landing out-of-order behind a transient
+/// `UNKNOWN_TOPIC_OR_PARTITION` rejection on round 0 (`seq = 0`).
+#[test]
+fn fresh_partition_gates_to_one_in_flight_on_initial_error() {
+    start(vec![Fault {
+        api: ApiKey::Produce,
+        code: 3, // UNKNOWN_TOPIC_OR_PARTITION while fresh partition loads
+        times: 2,
+        after: 0,
+    }]);
+
+    drive(async {
+        let mut producer = Producer::<Sim>::idempotent(Sim, &bootstrap(), "sim")
+            .await
+            .expect("idempotent producer");
+        for _ in 0..10 {
+            producer
+                .enqueue("t", 0, &records(1))
+                .await
+                .expect("enqueue");
+        }
+        let written = producer
+            .flush()
+            .await
+            .expect("unestablished gate must prevent out-of-order gap");
+        assert_eq!(written.len(), 10);
+    });
+
+    let j = journal();
+    assert_eq!(j.produced.len(), 10);
+    for (i, &(p, seq, count)) in j.produced.iter().enumerate() {
+        assert_eq!((p, seq, count), (0, i as i32, 1));
+    }
+    // 2 rejected attempts of batch 0 + 10 accepted batches = exactly 12 Produce
+    // requests (batches 1..4 were never sent ahead of unestablished batch 0).
+    assert_eq!(j.count(ApiKey::Produce), 12);
+}
+
+/// Regression test (#49 + #50): pre-established partition still pipelines
+/// multiple batches in one window; a mid-window `NOT_LEADER_OR_FOLLOWER` on
+/// round 0 produces `OUT_OF_ORDER_SEQUENCE` consequence errors on rounds 1..3
+/// (since broker already has `ProducerStateEntry`), which are suppressed and
+/// retried cleanly in order without gaps or duplicates.
+#[test]
+fn established_partition_mid_window_failure_resends_behind_without_duplicating() {
+    start(Vec::new());
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        // Establish partition 0 with batch 0 (`seq = 0`).
+        producer.send("t", 0, &records(1)).await.expect("establish");
+
+        sim::push_fault(Fault {
+            api: ApiKey::Produce,
+            code: 6, // NOT_LEADER_OR_FOLLOWER on round 0 of the 4-batch window
+            times: 1,
+            after: 0,
+        });
+        for _ in 0..4 {
+            producer
+                .enqueue("t", 0, &records(1))
+                .await
+                .expect("enqueue");
+        }
+        let written = producer.flush().await.expect("flush must recover");
+        assert_eq!(written.len(), 4);
+    });
+
+    let j = journal();
+    assert_eq!(
+        j.produced,
+        vec![(0, 0, 1), (0, 1, 1), (0, 2, 1), (0, 3, 1), (0, 4, 1)]
+    );
+    // 1 establish + 4 in failing window (1 NOT_LEADER + 3 OUT_OF_ORDER) +
+    // 1 re-establish retry (seq 1) + 3 pipelined (seq 2..4) = 9 Produce RPCs.
+    assert_eq!(j.count(ApiKey::Produce), 9);
+}
+
+/// Regression test (#49 + #50 defense-in-depth):
+/// 1. Ambiguous-append `REQUEST_TIMED_OUT` (code 7) on round 0 (broker actually
+///    persisted round 0) followed by `Ok` on round 1 must NOT falsely fence —
+///    contiguous retry deduplicates via `DUPLICATE_SEQUENCE_NUMBER`.
+/// 2. Definite non-append `NOT_ENOUGH_REPLICAS` (code 19) on round 0 followed
+///    by `Ok` on round 1 (empty broker state accepted round 1 out of order)
+///    MUST immediately fence with fatal `OUT_OF_ORDER_SEQUENCE_NUMBER` (45).
+#[test]
+fn defense_in_depth_fences_on_non_append_gap_but_recovers_on_ambiguous_timeout() {
+    // Part 1: ambiguous REQUEST_TIMED_OUT on round 0 + Ok on round 1 -> recovers.
+    start(Vec::new());
+    drive(async {
+        let mut producer = Producer::<Sim>::idempotent(Sim, &bootstrap(), "sim")
+            .await
+            .expect("producer");
+        producer.send("t", 0, &records(1)).await.expect("establish");
+
+        // Next Produce persists seq=1 locally AND returns REQUEST_TIMED_OUT (7);
+        // round 1 (seq=2) in the same window then legitimately returns Ok!
+        sim::set_persist_then_error(7, 1);
+        producer.enqueue("t", 0, &records(1)).await.expect("enq 1");
+        producer.enqueue("t", 0, &records(1)).await.expect("enq 2");
+        let written = producer
+            .flush()
+            .await
+            .expect("ambiguous timeout + later Ok must recover via dedup");
+        assert_eq!(written.len(), 2);
+    });
+    let j = journal();
+    assert_eq!(j.produced, vec![(0, 0, 1), (0, 1, 1), (0, 2, 1)]);
+
+    // Part 2: definite non-append NOT_ENOUGH_REPLICAS (19) on round 0 + Ok on
+    // round 1 (after broker state wipe) -> immediately fences with Fatal 45.
+    start(Vec::new());
+    drive(async {
+        let mut producer = Producer::<Sim>::idempotent(Sim, &bootstrap(), "sim")
+            .await
+            .expect("producer");
+        producer.send("t", 0, &records(1)).await.expect("establish");
+
+        sim::clear_broker_producer_state();
+        sim::push_fault(Fault {
+            api: ApiKey::Produce,
+            code: 19, // NOT_ENOUGH_REPLICAS (definite non-append) on round 0
+            times: 1,
+            after: 0,
+        });
+        producer.enqueue("t", 0, &records(1)).await.expect("enq 1");
+        producer.enqueue("t", 0, &records(1)).await.expect("enq 2");
+        let err = producer
+            .flush()
+            .await
+            .expect_err("Ok behind definite non-append failure must fence");
+        assert!(
+            matches!(
+                err,
+                barnabas_client::Error::Broker {
+                    code: 45,
+                    disposition: barnabas_core::Disposition::Fatal,
+                    ..
+                }
+            ),
+            "expected fatal OUT_OF_ORDER_SEQUENCE_NUMBER (45), got: {err}"
+        );
+        assert_eq!(producer.state(), barnabas_core::TxnState::Fatal);
+    });
+}
+
+/// Regression test (#57): a retried batch (`attempts >= 2`) that was already
+/// persisted during a prior `TransportDrop` and then hits `NOT_ENOUGH_REPLICAS`
+/// (19) on retry while the following batch (`seq = 2`) legitimately succeeds
+/// must NOT be falsely fenced — the next retry deduplicates both cleanly.
+#[test]
+fn retry_non_append_error_after_prior_transport_drop_recovers_without_false_fencing() {
+    start(Vec::new());
+
+    drive(async {
+        let mut producer = Producer::<Sim>::idempotent(Sim, &bootstrap(), "sim")
+            .await
+            .expect("producer");
+        producer.send("t", 0, &records(1)).await.expect("establish");
+
+        // Window 1: round 0 (seq=1) persists and drops socket (`drop_after_persist`).
+        // Window 2: round 0 retry (seq=1, attempts=2) hits NOT_ENOUGH_REPLICAS (19);
+        //           round 1 (seq=2) legitimately appends and returns Ok.
+        // Window 3: retries seq=1 and seq=2 -> both deduplicate cleanly.
+        sim::set_drop_after_persist(1);
+        sim::push_fault(Fault {
+            api: ApiKey::Produce,
+            code: 19, // NOT_ENOUGH_REPLICAS on Window 2 round 0
+            times: 1,
+            after: 1, // let Window 1 round 0 pass through to persist+drop
+        });
+        producer.enqueue("t", 0, &records(1)).await.expect("enq 1");
+        producer.enqueue("t", 0, &records(1)).await.expect("enq 2");
+        let written = producer
+            .flush()
+            .await
+            .expect("retry behind prior transport drop must recover, not falsely fence");
+        assert_eq!(written.len(), 2);
+        assert_ne!(producer.state(), barnabas_core::TxnState::Fatal);
+    });
+
+    let j = journal();
+    assert_eq!(j.produced, vec![(0, 0, 1), (0, 1, 1), (0, 2, 1)]);
 }
