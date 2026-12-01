@@ -64,7 +64,7 @@ async fn a_topic_can_be_created_described_expanded_and_deleted() {
 
     // `count` is the new total, not a delta.
     admin.create_partitions(&topic, 4).await.expect("expand");
-    for _ in 0..40 {
+    for _ in 0..100 {
         admin
             .cluster()
             .refresh_metadata(&topic)
@@ -219,7 +219,7 @@ async fn an_assigned_consumer_is_told_when_a_topic_grows() {
     admin.create_partitions(&topic, 3).await.expect("expand");
 
     let mut told = Vec::new();
-    for _ in 0..40 {
+    for _ in 0..100 {
         consumer.poll().await.expect("poll");
         told = consumer.take_expansions();
         if !told.is_empty() {
@@ -348,15 +348,21 @@ async fn a_producer_places_keys_against_the_new_count() {
     producer.flush().await.expect("flush");
 
     admin.create_partitions(&topic, 4).await.expect("expand");
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let mut used = std::collections::BTreeSet::new();
-    for i in 0..40 {
-        let partition = producer
-            .partition_for(&topic, Some(format!("k{i}").as_bytes()))
-            .await
-            .expect("partition for");
-        used.insert(partition);
+    for _ in 0..100 {
+        used.clear();
+        for i in 0..40 {
+            let partition = producer
+                .partition_for(&topic, Some(format!("k{i}").as_bytes()))
+                .await
+                .expect("partition for");
+            used.insert(partition);
+        }
+        if used.len() > 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
         used.len() > 1,
