@@ -66,6 +66,8 @@ pub struct Journal {
     pub produce_widths: Vec<usize>,
     /// How many partitions each `AddPartitionsToTxn` enrolled.
     pub enroll_widths: Vec<usize>,
+    /// `(session_id, session_epoch)` sent on each `FetchRequest`, in order.
+    pub fetch_sessions: Vec<(i32, i32)>,
 }
 
 impl Journal {
@@ -95,6 +97,10 @@ struct World {
     faults: Vec<Fault>,
     closes: Vec<Close>,
     hangs: Vec<Hang>,
+    /// `(api, times, after)` hangs that let `after` calls succeed first.
+    hangs_after: Vec<(ApiKey, usize, usize)>,
+    /// Optional per-partition leader node ids (default all broker 1).
+    partition_leaders: Vec<i32>,
     /// Number of `Produce` requests where the broker persists the batch to the
     /// log AND THEN drops the socket before sending the response (ambiguous drop).
     drop_after_persist: usize,
@@ -202,6 +208,16 @@ pub fn set_committed_offset(partition: i32, offset: i64) {
     WORLD.with(|w| {
         w.borrow_mut().committed_offsets.insert(partition, offset);
     });
+}
+
+/// Script a hang on `api` after letting `after` requests succeed first.
+pub fn push_hang_after(api: ApiKey, times: usize, after: usize) {
+    WORLD.with(|w| w.borrow_mut().hangs_after.push((api, times, after)));
+}
+
+/// Configure leader broker ids for partitions 0..4 (1 -> broker-1:9092, 2 -> broker-2:9092).
+pub fn set_partition_leaders(leaders: Vec<i32>) {
+    WORLD.with(|w| w.borrow_mut().partition_leaders = leaders);
 }
 
 /// Take the journal for assertions.
@@ -379,6 +395,56 @@ impl Transport for YieldOnReadSim {
     }
 }
 
+/// A transport that yields `Poll::Pending` once right before `write_all` on a
+/// specific broker address, letting a test cancel a multi-broker loop right
+/// after Broker A's send succeeded and before Broker B's send starts.
+#[derive(Clone)]
+pub struct YieldOnWriteSim {
+    pub yield_addr: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+}
+
+pub struct YieldWriteStream {
+    addr: String,
+    inner: SimStream,
+    yield_addr: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+}
+
+impl Transport for YieldOnWriteSim {
+    type Stream = YieldWriteStream;
+
+    async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
+        Ok(YieldWriteStream {
+            addr: addr.to_owned(),
+            inner: Sim.connect(addr).await?,
+            yield_addr: std::rc::Rc::clone(&self.yield_addr),
+        })
+    }
+
+    async fn read(stream: &mut Self::Stream, buf: &mut [u8]) -> io::Result<usize> {
+        Sim::read(&mut stream.inner, buf).await
+    }
+
+    async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
+        let should_yield = {
+            let mut slot = stream.yield_addr.borrow_mut();
+            if slot.as_deref() == Some(stream.addr.as_str()) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_yield {
+            YieldOnce(false).await;
+        }
+        Sim::write_all(&mut stream.inner, buf).await
+    }
+
+    async fn sleep(_dur: Duration) {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Encode a valid magic-2 RecordBatch for `Fetch` simulator tests.
 pub fn encode_fetch_batch(base_offset: i64, count: usize) -> Bytes {
     use kafka_protocol::records::{
@@ -449,6 +515,18 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         world.hangs[idx].times -= 1;
         return Answer::Hang;
     }
+    if let Some(idx) = world
+        .hangs_after
+        .iter()
+        .position(|(a, times, _)| *a == api_key && *times > 0)
+    {
+        if world.hangs_after[idx].2 > 0 {
+            world.hangs_after[idx].2 -= 1;
+        } else {
+            world.hangs_after[idx].1 -= 1;
+            return Answer::Hang;
+        }
+    }
 
     let fault = take_fault(world, api_key);
     let body = match api_key {
@@ -470,7 +548,12 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         }),
         ApiKey::Metadata => {
             let req = MetadataRequest::decode(&mut buf, version).expect("metadata request");
-            encode(api_key, version, &header, &metadata_response(&req, fault))
+            encode(
+                api_key,
+                version,
+                &header,
+                &metadata_response(world, &req, fault),
+            )
         }
         ApiKey::FindCoordinator => encode(api_key, version, &header, &{
             let mut r = FindCoordinatorResponse::default();
@@ -581,6 +664,10 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         }
         ApiKey::Fetch => {
             let req = FetchRequest::decode(&mut buf, version).expect("fetch request");
+            world
+                .journal
+                .fetch_sessions
+                .push((req.session_id, req.session_epoch));
             let scripted = world.fetch_queue.pop_front().unwrap_or_default();
             let mut part_resps = Vec::new();
             for (p_idx, err, records) in scripted {
@@ -845,11 +932,20 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
     Answer::Bytes(body)
 }
 
-fn metadata_response(req: &MetadataRequest, fault: Option<i16>) -> MetadataResponse {
-    let mut broker = metadata_response::MetadataResponseBroker::default();
-    broker.node_id = BrokerId(1);
-    broker.host = StrBytes::from_static_str("broker-1");
-    broker.port = 9092;
+fn metadata_response(world: &World, req: &MetadataRequest, fault: Option<i16>) -> MetadataResponse {
+    let mut broker1 = metadata_response::MetadataResponseBroker::default();
+    broker1.node_id = BrokerId(1);
+    broker1.host = StrBytes::from_static_str("broker-1");
+    broker1.port = 9092;
+
+    let mut brokers = vec![broker1];
+    if world.partition_leaders.contains(&2) {
+        let mut broker2 = metadata_response::MetadataResponseBroker::default();
+        broker2.node_id = BrokerId(2);
+        broker2.host = StrBytes::from_static_str("broker-2");
+        broker2.port = 9092;
+        brokers.push(broker2);
+    }
 
     let name = req
         .topics
@@ -858,13 +954,17 @@ fn metadata_response(req: &MetadataRequest, fault: Option<i16>) -> MetadataRespo
         .and_then(|t| t.name.clone())
         .unwrap_or(TopicName(StrBytes::from_static_str("t")));
 
-    // Four partitions, all led by the one simulated broker: enough for keys to
-    // spread, so a test can tell one batched request from four unbatched ones.
+    // Four partitions, all led by broker 1 unless overridden in `partition_leaders`.
     let partitions = (0..4)
         .map(|index| {
             let mut partition = metadata_response::MetadataResponsePartition::default();
             partition.partition_index = index;
-            partition.leader_id = BrokerId(1);
+            let leader = world
+                .partition_leaders
+                .get(index as usize)
+                .copied()
+                .unwrap_or(1);
+            partition.leader_id = BrokerId(leader);
             partition
         })
         .collect();
@@ -876,7 +976,7 @@ fn metadata_response(req: &MetadataRequest, fault: Option<i16>) -> MetadataRespo
 
     let mut r = MetadataResponse::default();
     r.controller_id = BrokerId(1);
-    r.brokers = vec![broker];
+    r.brokers = brokers;
     r.topics = vec![topic];
     r
 }

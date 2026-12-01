@@ -169,6 +169,16 @@ pub struct Producer<T: Transport> {
     /// Base offsets from the window being processed, keyed by partition and
     /// round. Cleared each time the window is retired.
     offsets: BTreeMap<((String, i32), usize), i64>,
+    /// True after `abort_transaction` drops wire-attempted batches until the
+    /// post-abort KIP-360 `InitProducerId` epoch bump succeeds. Persisted on
+    /// `Producer` (not stack-local) so retrying an interrupted `EndTxn(false)`
+    /// or `InitProducerId` always finishes the bump before the next txn opens.
+    needs_epoch_bump: bool,
+    /// True while a pipelined `Produce` window is in flight. If `flush()` is
+    /// dropped mid-window (e.g. between Broker A's `send_at` and Broker B's
+    /// `send_at`), the next producer RPC evicts any pooled socket with
+    /// `in_flight > 0` before proceeding.
+    in_window: bool,
 }
 
 impl<T: Transport> Producer<T> {
@@ -236,6 +246,8 @@ impl<T: Transport> Producer<T> {
             pending: BTreeMap::new(),
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             offsets: BTreeMap::new(),
+            needs_epoch_bump: false,
+            in_window: false,
         };
         me.init_producer_id().await?;
         Ok(me)
@@ -282,6 +294,8 @@ impl<T: Transport> Producer<T> {
             pending: BTreeMap::new(),
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             offsets: BTreeMap::new(),
+            needs_epoch_bump: false,
+            in_window: false,
         };
         me.init_producer_id().await?;
         Ok(me)
@@ -377,6 +391,16 @@ impl<T: Transport> Producer<T> {
         T::sleep(delay).await;
     }
 
+    /// Evict any pooled connections still carrying in-flight requests if a
+    /// prior pipelined `flush()` future was dropped mid-window.
+    fn cleanup_cancelled_window(&mut self) {
+        if self.in_window {
+            self.cluster.evict_busy_connections();
+            self.offsets.clear();
+            self.in_window = false;
+        }
+    }
+
     /// Send a coordinator request, honouring the disposition of whatever comes
     /// back: retry in place, re-discover, or fail.
     ///
@@ -394,6 +418,7 @@ impl<T: Transport> Producer<T> {
         Resp: kafka_protocol::protocol::Decodable,
         F: Fn(&Resp) -> i16,
     {
+        self.cleanup_cancelled_window();
         for attempt in 0..MAX_RETRIES {
             let addr = self.coordinator_addr().await?;
             let resp: Resp = if addr.is_empty() {
@@ -451,6 +476,7 @@ impl<T: Transport> Producer<T> {
     }
 
     async fn init_producer_id_with(&mut self, current: Option<ProducerIdentity>) -> Result<()> {
+        self.cleanup_cancelled_window();
         let txn_id = self.transactional_id.clone();
         let timeout_ms = self.timeout_ms;
 
@@ -529,8 +555,15 @@ impl<T: Transport> Producer<T> {
     /// Open a transaction.
     ///
     /// # Errors
-    /// If the producer is fenced, uninitialised, or already in a transaction.
+    /// If the producer is fenced, uninitialised, already in a transaction, or
+    /// still waiting for a retried [`Self::abort_transaction`] to complete a
+    /// post-abort epoch bump.
     pub fn begin_transaction(&mut self) -> Result<()> {
+        if self.needs_epoch_bump {
+            return Err(Error::Producer(
+                barnabas_core::producer::ProducerError::TransactionEnding { committed: false },
+            ));
+        }
         self.state.begin_transaction().map_err(Error::Producer)
     }
 
@@ -545,6 +578,11 @@ impl<T: Transport> Producer<T> {
     /// If no transaction is open, flushing fails, or the coordinator rejects
     /// the commit.
     pub async fn commit_transaction(&mut self) -> Result<()> {
+        if self.needs_epoch_bump {
+            return Err(Error::Producer(
+                barnabas_core::producer::ProducerError::TransactionEnding { committed: false },
+            ));
+        }
         match self.state.state() {
             barnabas_core::TxnState::Ending => self.end_transaction(true).await,
             barnabas_core::TxnState::InTransaction => {
@@ -560,11 +598,27 @@ impl<T: Transport> Producer<T> {
     /// was already put on the wire before the abort, the producer bumps its
     /// epoch (KIP-360) after `EndTxn(false)` so sequence tracking stays exact.
     ///
+    /// Retrying `abort_transaction` after an interrupted `EndTxn(false)` or
+    /// post-abort `InitProducerId` safely completes the remaining step(s)
+    /// without re-sending an already-completed `EndTxn(false)`.
+    ///
     /// # Errors
     /// As [`Self::commit_transaction`].
     pub async fn abort_transaction(&mut self) -> Result<()> {
         match self.state.state() {
-            barnabas_core::TxnState::Ending => return self.end_transaction(false).await,
+            barnabas_core::TxnState::Ready if self.needs_epoch_bump => {
+                self.bump_epoch().await?;
+                self.needs_epoch_bump = false;
+                return Ok(());
+            }
+            barnabas_core::TxnState::Ending => {
+                self.end_transaction(false).await?;
+                if self.needs_epoch_bump {
+                    self.bump_epoch().await?;
+                    self.needs_epoch_bump = false;
+                }
+                return Ok(());
+            }
             barnabas_core::TxnState::InTransaction => {}
             _ => return self.end_transaction(false).await,
         }
@@ -579,9 +633,11 @@ impl<T: Transport> Producer<T> {
                     .rewind_unsent(&topic, partition, first.range.base);
             }
         }
+        self.needs_epoch_bump |= any_attempted;
         self.end_transaction(false).await?;
-        if any_attempted {
+        if self.needs_epoch_bump {
             self.bump_epoch().await?;
+            self.needs_epoch_bump = false;
         }
         Ok(())
     }
@@ -720,6 +776,7 @@ impl<T: Transport> Producer<T> {
         group_id: &str,
         req: &TxnOffsetCommitRequest,
     ) -> Result<()> {
+        self.cleanup_cancelled_window();
         let mut addr: Option<String> = None;
         for attempt in 0..MAX_RETRIES {
             let at = match addr.clone() {
@@ -1202,6 +1259,7 @@ impl<T: Transport> Producer<T> {
     /// Flush only batches already encoded in `self.pending` (leaving any
     /// partial batches in `self.staged` undisturbed).
     async fn flush_pending(&mut self) -> Result<Vec<(String, i32, i64)>> {
+        self.cleanup_cancelled_window();
         let mut written: Vec<(String, i32, i64)> = Vec::new();
 
         for attempt in 0..MAX_RETRIES {
@@ -1233,19 +1291,23 @@ impl<T: Transport> Producer<T> {
             }
 
             let depth = self.window_depth(&by_broker);
+            self.in_window = true;
             let rounds = match self.send_window(&by_broker, depth).await {
                 Ok(rounds) => rounds,
                 Err(Error::Io(_)) if attempt + 1 < MAX_RETRIES => {
+                    self.in_window = false;
                     self.offsets.clear();
                     Self::backoff(attempt).await;
                     continue;
                 }
                 Err(e) => {
+                    self.in_window = false;
                     self.offsets.clear();
                     return Err(e);
                 }
             };
             let (outcomes, transport_error) = self.collect_window(&rounds).await;
+            self.in_window = false;
 
             // `failed_at[p]` is the earliest round that failed for `p`;
             // everything at or after it stays queued.
@@ -1582,6 +1644,7 @@ impl<T: Transport> Producer<T> {
     /// # Errors
     /// If the topic still has no partitions after the wait.
     async fn partition_count_waiting(&mut self, topic: &str) -> Result<i32> {
+        self.cleanup_cancelled_window();
         for attempt in 0..MAX_RETRIES {
             match self.cluster.partition_count(topic).await {
                 Ok(count) if count > 0 => return Ok(count),

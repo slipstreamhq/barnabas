@@ -501,6 +501,14 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
 
 impl<T: Transport, A: ?Sized + Assignor> GroupProtocol<T> for ClassicProtocol<A> {
     async fn advance(&mut self, cluster: &mut Cluster<T>) -> Result<Membership> {
+        // Drain any pending revocations (for example from a fenced
+        // `OffsetCommit`) BEFORE issuing `JoinGroup`, upholding
+        // revoke-before-join.
+        let pending_lost = self.member.take_lost();
+        if !pending_lost.is_empty() {
+            return Ok(Membership::Revoked(pending_lost));
+        }
+
         let step = self.member.step();
         let outcome = match step {
             Step::Join { .. } => self.join(cluster).await?,

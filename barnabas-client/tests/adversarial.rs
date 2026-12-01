@@ -1747,3 +1747,425 @@ fn find_coordinator_v4_and_malformed_api_versions_do_not_panic() {
         producer.commit_transaction().await.expect("commit");
     });
 }
+
+// ── Audit #28 P0/P1 regression tests ─────────────────────────────────────────
+
+/// Regression test (audit #28 #1a): retrying `abort_transaction()` after an
+/// interrupted `EndTxn(false)` MUST still run the KIP-360 epoch bump so the
+/// next transaction succeeds.
+#[test]
+fn abort_transaction_retried_after_end_txn_timeout_still_bumps_epoch() {
+    sim::start_with(
+        Vec::new(),
+        Vec::new(),
+        vec![
+            Hang {
+                api: ApiKey::Produce,
+                times: 1,
+            },
+            Hang {
+                api: ApiKey::EndTxn,
+                times: 1,
+            },
+        ],
+    );
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin 1");
+        producer
+            .enqueue("t", 0, &records(2))
+            .await
+            .expect("enqueue");
+        assert!(matches!(
+            producer.flush().await,
+            Err(barnabas_client::Error::Timeout { .. })
+        ));
+
+        let epoch_before = producer.identity().expect("id").epoch;
+        // First abort drops attempted pending batch and times out on EndTxn(false).
+        assert!(matches!(
+            producer.abort_transaction().await,
+            Err(barnabas_client::Error::Timeout { .. })
+        ));
+        assert_eq!(producer.state(), barnabas_core::TxnState::Ending);
+
+        // Retrying abort must finish EndTxn(false) AND bump epoch.
+        producer
+            .abort_transaction()
+            .await
+            .expect("retry abort must succeed");
+        assert!(
+            producer.identity().expect("id").epoch > epoch_before,
+            "epoch must still bump after EndTxn(false) retry"
+        );
+
+        producer.begin_transaction().expect("begin 2");
+        producer
+            .send("t", 0, &records(1))
+            .await
+            .expect("send txn 2");
+        producer.commit_transaction().await.expect("commit 2");
+    });
+}
+
+/// Regression test (audit #28 #1b): if `EndTxn(false)` succeeds during
+/// `abort_transaction()` and the subsequent KIP-360 `InitProducerId` fails,
+/// `begin_transaction()` must be refused until a retried `abort_transaction()`
+/// completes the epoch bump (without re-sending `EndTxn(false)`).
+#[test]
+fn abort_transaction_retried_after_bump_epoch_timeout_does_not_resend_end_txn() {
+    sim::start_with(
+        Vec::new(),
+        Vec::new(),
+        vec![Hang {
+            api: ApiKey::Produce,
+            times: 1,
+        }],
+    );
+    // Let the initial `InitProducerId` succeed, then hang the post-abort bump.
+    sim::push_hang_after(ApiKey::InitProducerId, 1, 1);
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin 1");
+        producer
+            .enqueue("t", 0, &records(2))
+            .await
+            .expect("enqueue");
+        assert!(matches!(
+            producer.flush().await,
+            Err(barnabas_client::Error::Timeout { .. })
+        ));
+
+        let epoch_before = producer.identity().expect("id").epoch;
+        // EndTxn(false) succeeds (state becomes Ready), then InitProducerId hangs.
+        assert!(matches!(
+            producer.abort_transaction().await,
+            Err(barnabas_client::Error::Timeout {
+                op: ApiKey::InitProducerId,
+                ..
+            })
+        ));
+        assert_eq!(producer.state(), barnabas_core::TxnState::Ready);
+
+        // Starting a new transaction before the epoch bump completes must fail.
+        assert!(matches!(
+            producer.begin_transaction(),
+            Err(barnabas_client::Error::Producer(
+                barnabas_core::producer::ProducerError::TransactionEnding { committed: false }
+            ))
+        ));
+
+        // Retrying abort runs ONLY InitProducerId (NOT a second EndTxn(false)).
+        producer
+            .abort_transaction()
+            .await
+            .expect("retry abort completes epoch bump");
+        assert!(producer.identity().expect("id").epoch > epoch_before);
+
+        let j_before_txn2 = journal();
+        assert_eq!(
+            j_before_txn2.count(ApiKey::EndTxn),
+            1,
+            "EndTxn(false) must not be re-sent once it already succeeded"
+        );
+
+        producer.begin_transaction().expect("begin 2");
+        producer
+            .send("t", 0, &records(1))
+            .await
+            .expect("send txn 2");
+        producer.commit_transaction().await.expect("commit 2");
+    });
+}
+
+/// Regression test (audit #28 #2): after a KIP-227 `!session_valid` full-fetch
+/// fallback from an existing session (`epoch > 1`), the subsequent incremental
+/// `FetchRequest` must carry `session_epoch == 1`, NOT `old_epoch + 1`.
+#[test]
+fn consumer_fetch_fallback_resets_session_epoch_to_1() {
+    sim::start(Vec::new());
+    sim::set_partition_leaders(vec![1, 1, 1, 1]);
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-c",
+            barnabas_core::IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+        consumer.assign("t", 0, 0).await.expect("assign 0");
+        consumer.assign("t", 1, 0).await.expect("assign 1");
+
+        // Poll 3 times on broker-1 so session epoch advances: 0 -> 1 -> 2 -> 3.
+        for _ in 0..3 {
+            let _ = consumer.poll().await.expect("poll");
+        }
+        // Now move partition 1 to broker-2 via metadata refresh (without
+        // resetting broker-1's session explicitly). broker-1's `session.known`
+        // still contains ("t", 1), triggering `!session_valid` full-fetch
+        // fallback `(session_id=0, session_epoch=0)`.
+        sim::set_partition_leaders(vec![1, 2, 1, 1]);
+        consumer.set_metadata_max_age(std::time::Duration::ZERO);
+        // Poll twice: first poll sends fallback `(0, 0)` to broker-1 (and `(0, 0)`
+        // to broker-2); second poll MUST send `(42, 1)` to broker-1, NOT `(42, 4)`!
+        let _ = consumer.poll().await.expect("fallback poll");
+        let _ = consumer
+            .poll()
+            .await
+            .expect("post-fallback incremental poll");
+
+        let j = journal();
+        // First 3 fetches on broker-1: (0,0), (42,1), (42,2).
+        // Next 2 fetches (fallback poll: broker-1 + broker-2): (0,0), (0,0).
+        // Next 2 fetches (post-fallback poll: broker-1 + broker-2): (42,1), (42,1).
+        assert_eq!(
+            j.fetch_sessions,
+            vec![(0, 0), (42, 1), (42, 2), (0, 0), (0, 0), (42, 1), (42, 1),],
+            "post-fallback session epoch must reset to 1, not old_epoch + 1"
+        );
+    });
+}
+
+/// Regression test (audit #28 #3): after `OffsetCommit` returns
+/// `UNKNOWN_MEMBER_ID` (25), the next `advance` / `heartbeat` must fire
+/// `on_revoked` BEFORE sending `JoinGroup`.
+#[test]
+fn offset_commit_fencing_emits_revocation_before_join_group() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type RevokedLog = Rc<RefCell<Vec<(Vec<i32>, usize)>>>;
+
+    struct OrderListener {
+        revoked: RevokedLog,
+    }
+    impl barnabas_client::RebalanceListener for OrderListener {
+        fn on_revoked(&mut self, parts: &[barnabas_core::group::TopicPartition]) {
+            // Snapshot how many JoinGroups had occurred *at the moment* on_revoked ran.
+            let join_count_so_far = sim::journal().count(ApiKey::JoinGroup);
+            self.revoked.borrow_mut().push((
+                parts.iter().map(|p| p.partition).collect(),
+                join_count_so_far,
+            ));
+        }
+        fn on_assigned(&mut self, _parts: &[barnabas_core::group::TopicPartition]) {}
+    }
+
+    sim::start(vec![Fault {
+        api: ApiKey::OffsetCommit,
+        code: 25, // UNKNOWN_MEMBER_ID
+        times: 1,
+        after: 0,
+    }]);
+
+    drive(async {
+        let revoked = Rc::new(RefCell::new(Vec::new()));
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-c",
+            barnabas_core::IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+        consumer.set_rebalance_listener(Box::new(OrderListener {
+            revoked: Rc::clone(&revoked),
+        }));
+
+        // Initial join + assignment of [0, 1].
+        sim::push_join(0, 1, "m-1", "other");
+        sim::push_sync(0, vec![0, 1]);
+        consumer
+            .subscribe(
+                "g-fenced",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::group::CooperativeStickyAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe");
+        assert!(consumer.heartbeat().await.expect("initial join"));
+        // Clear journal so join count starts at 0 before the fenced commit.
+        let _ = sim::journal();
+
+        // OffsetCommit returns UNKNOWN_MEMBER_ID (25).
+        assert!(matches!(
+            consumer.commit().await,
+            Err(barnabas_client::Error::Broker { code: 25, .. })
+        ));
+
+        // Next heartbeat must fire on_revoked([0, 1]) BEFORE sending JoinGroup!
+        sim::push_join(0, 2, "m-2", "other");
+        sim::push_sync(0, vec![0]);
+        assert!(consumer
+            .heartbeat()
+            .await
+            .expect("rejoin after commit fence"));
+
+        let events = revoked.borrow();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].0,
+            vec![0, 1],
+            "must revoke all previously held partitions"
+        );
+        assert_eq!(
+            events[0].1, 0,
+            "on_revoked must fire BEFORE JoinGroup is sent on the wire"
+        );
+    });
+}
+
+/// Regression test (audit #28 #4a): dropping `Producer::flush()` mid-window
+/// after Broker 1's `send_at` succeeded and while suspended on Broker 2's
+/// `write_all` must evict Broker 1's busy socket on the next call so neither
+/// `ConnectionBusy` nor shifted responses occur.
+#[test]
+fn dropped_producer_flush_mid_multi_broker_window_evicts_busy_socket() {
+    sim::start(Vec::new());
+    sim::set_partition_leaders(vec![1, 2, 1, 1]);
+
+    drive(async {
+        let yield_addr = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let transport = sim::YieldOnWriteSim {
+            yield_addr: std::rc::Rc::clone(&yield_addr),
+        };
+        let mut producer = Producer::transactional(transport, &bootstrap(), "sim", "tx-cancel")
+            .await
+            .expect("producer");
+        producer.begin_transaction().expect("begin");
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue p0");
+        producer
+            .enqueue("t", 1, &records(1))
+            .await
+            .expect("enqueue p1");
+
+        // Pre-connect broker-2 via leader routing? Actually `flush()` connects
+        // broker-2 inside `send_at` if needed; arm yield right on broker-2:9092
+        // AFTER ApiVersions? Better: flush one dummy batch first so both
+        // broker-1 and broker-2 are already connected and idle!
+        producer.flush().await.expect("warmup flush");
+
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue p0 #2");
+        producer
+            .enqueue("t", 1, &records(1))
+            .await
+            .expect("enqueue p1 #2");
+
+        // Arm yield on broker-2:9092 write_all: broker-1's Produce succeeds
+        // (`in_flight == 1`), then broker-2 suspends -> we drop `flush()`!
+        *yield_addr.borrow_mut() = Some("broker-2:9092".to_owned());
+        {
+            let mut fut = Box::pin(producer.flush());
+            let waker = futures_lite::future::block_on(std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(cx.waker().clone())
+            }));
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(
+                fut.as_mut().poll(&mut cx).is_pending(),
+                "must suspend on broker-2 write_all before drop"
+            );
+        }
+
+        // Next `flush()` and `commit_transaction()` must evict broker-1's
+        // orphaned busy connection, recover via DUPLICATE_SEQUENCE_NUMBER on
+        // p0, write p1 cleanly, and never hit `ConnectionBusy`!
+        let written = producer
+            .flush()
+            .await
+            .expect("retry flush after mid-window drop must succeed");
+        assert_eq!(written.len(), 2);
+        producer
+            .commit_transaction()
+            .await
+            .expect("commit after cancellation recovery must succeed");
+
+        let j = journal();
+        let p0_seqs: Vec<i32> = j
+            .produced
+            .iter()
+            .filter(|(p, _, _)| *p == 0)
+            .map(|(_, s, _)| *s)
+            .collect();
+        let p1_seqs: Vec<i32> = j
+            .produced
+            .iter()
+            .filter(|(p, _, _)| *p == 1)
+            .map(|(_, s, _)| *s)
+            .collect();
+        assert_eq!(p0_seqs, vec![0, 1], "p0 must have zero gaps or duplicates");
+        assert_eq!(p1_seqs, vec![0, 1], "p1 must have zero gaps or duplicates");
+    });
+}
+
+/// Regression test (audit #28 #4b): dropping `Consumer::poll()` mid-`issue_fetch`
+/// after Broker 1's `Fetch` was sent and while suspended on Broker 2's
+/// `write_all` must cause the next `poll()` to discard Broker 1's partial
+/// outstanding fetch and re-issue across BOTH brokers (never skipping Broker 2).
+#[test]
+fn dropped_consumer_issue_fetch_mid_multi_broker_loop_drains_and_fetches_both() {
+    sim::start(Vec::new());
+    sim::set_partition_leaders(vec![1, 2, 1, 1]);
+
+    drive(async {
+        let yield_addr = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let transport = sim::YieldOnWriteSim {
+            yield_addr: std::rc::Rc::clone(&yield_addr),
+        };
+        let mut consumer = barnabas_client::Consumer::<sim::YieldOnWriteSim>::new(
+            transport,
+            &bootstrap(),
+            "sim-c",
+            barnabas_core::IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+        consumer.assign("t", 0, 0).await.expect("assign p0");
+        consumer.assign("t", 1, 0).await.expect("assign p1");
+
+        // Warmup poll so both broker-1 and broker-2 are connected.
+        let _ = consumer.poll().await.expect("warmup poll");
+
+        // Queue one empty fetch (for the discarded broker-1 partial fetch),
+        // followed by records on p0 (broker-1) and p1 (broker-2)!
+        sim::push_fetch(vec![]);
+        sim::push_fetch(vec![(0, 0, Some(sim::encode_fetch_batch(0, 2)))]);
+        sim::push_fetch(vec![(1, 0, Some(sim::encode_fetch_batch(0, 3)))]);
+
+        *yield_addr.borrow_mut() = Some("broker-2:9092".to_owned());
+        {
+            let mut fut = Box::pin(consumer.poll());
+            let waker = futures_lite::future::block_on(std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(cx.waker().clone())
+            }));
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(
+                fut.as_mut().poll(&mut cx).is_pending(),
+                "must suspend on broker-2 Fetch write_all before drop"
+            );
+        }
+
+        // Next `poll()` must discard broker-1's partial fetch and fetch BOTH
+        // broker-1 (p0: 2 records) and broker-2 (p1: 3 records)!
+        let groups = consumer
+            .poll()
+            .await
+            .expect("poll after mid-issue_fetch cancellation must succeed");
+        assert_eq!(groups.len(), 2, "must fetch BOTH broker-1 and broker-2");
+        assert_eq!(consumer.position_of("t", 0), Some(2));
+        assert_eq!(consumer.position_of("t", 1), Some(3));
+    });
+}
