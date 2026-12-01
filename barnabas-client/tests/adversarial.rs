@@ -2393,3 +2393,42 @@ fn defense_in_depth_fences_on_non_append_gap_but_recovers_on_ambiguous_timeout()
         assert_eq!(producer.state(), barnabas_core::TxnState::Fatal);
     });
 }
+
+/// Regression test (#57): a retried batch (`attempts >= 2`) that was already
+/// persisted during a prior `TransportDrop` and then hits `NOT_ENOUGH_REPLICAS`
+/// (19) on retry while the following batch (`seq = 2`) legitimately succeeds
+/// must NOT be falsely fenced — the next retry deduplicates both cleanly.
+#[test]
+fn retry_non_append_error_after_prior_transport_drop_recovers_without_false_fencing() {
+    start(Vec::new());
+
+    drive(async {
+        let mut producer = Producer::<Sim>::idempotent(Sim, &bootstrap(), "sim")
+            .await
+            .expect("producer");
+        producer.send("t", 0, &records(1)).await.expect("establish");
+
+        // Window 1: round 0 (seq=1) persists and drops socket (`drop_after_persist`).
+        // Window 2: round 0 retry (seq=1, attempts=2) hits NOT_ENOUGH_REPLICAS (19);
+        //           round 1 (seq=2) legitimately appends and returns Ok.
+        // Window 3: retries seq=1 and seq=2 -> both deduplicate cleanly.
+        sim::set_drop_after_persist(1);
+        sim::push_fault(Fault {
+            api: ApiKey::Produce,
+            code: 19, // NOT_ENOUGH_REPLICAS on Window 2 round 0
+            times: 1,
+            after: 1, // let Window 1 round 0 pass through to persist+drop
+        });
+        producer.enqueue("t", 0, &records(1)).await.expect("enq 1");
+        producer.enqueue("t", 0, &records(1)).await.expect("enq 2");
+        let written = producer
+            .flush()
+            .await
+            .expect("retry behind prior transport drop must recover, not falsely fence");
+        assert_eq!(written.len(), 2);
+        assert_ne!(producer.state(), barnabas_core::TxnState::Fatal);
+    });
+
+    let j = journal();
+    assert_eq!(j.produced, vec![(0, 0, 1), (0, 1, 1), (0, 2, 1)]);
+}

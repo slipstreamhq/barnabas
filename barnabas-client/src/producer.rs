@@ -1504,7 +1504,19 @@ impl<T: Transport> Producer<T> {
                                     });
                                 }
                             }
-                            failed_at.insert(key.clone(), (round, code.is_definite_non_append()));
+                            // Only treat a non-append error as proving the batch
+                            // is absent from the broker log on its FIRST wire
+                            // attempt (`attempts < 2`); a retried batch
+                            // (`attempts >= 2`) may already have persisted
+                            // during an earlier ambiguous drop/timeout (#57).
+                            let first_attempt = self
+                                .pending_get(&key.0, key.1)
+                                .and_then(|q| q.get(round))
+                                .is_some_and(|b| b.attempts < 2);
+                            failed_at.insert(
+                                key.clone(),
+                                (round, code.is_definite_non_append() && first_attempt),
+                            );
                         }
                     }
                 }
