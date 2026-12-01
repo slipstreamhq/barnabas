@@ -45,17 +45,22 @@ use crate::{check, Error, Result, Transport};
 /// deliberately generous: this is a liveness backstop, not a latency budget.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Largest single read. Bounds the per-connection buffer while still being big
-/// enough that a multi-megabyte fetch response arrives in a few reads.
-const MAX_READ: usize = 1024 * 1024;
+/// Initial read size when the 4-byte length prefix is not yet buffered.
+///
+/// Sized to 4 KiB so every small RPC reply (`Produce`, `Heartbeat`,
+/// `OffsetCommit`, `Metadata`) arrives in one L1d-resident read without
+/// zero-initializing a large scratch region on `AsyncRead` transports.
+const INITIAL_READ: usize = 4 * 1024;
+
+/// Largest single read once the length prefix is known. Bounds per-read
+/// reservation while still draining multi-megabyte fetch responses in a handful
+/// of syscalls.
+const MAX_READ: usize = 256 * 1024;
 
 /// One broker connection.
 pub(crate) struct Broker<T: Transport> {
     stream: T::Stream,
     conn: Connection,
-    /// Reused across reads, sized to the frame being read rather than to a
-    /// fixed chunk. See [`Self::recv`].
-    read_buf: Vec<u8>,
     /// What this broker said it speaks, per API key: `(min, max)`.
     ///
     /// **The point of the `ApiVersions` handshake, which this client used to
@@ -97,7 +102,6 @@ impl<T: Transport> Broker<T> {
         let mut me = Self {
             stream,
             conn: Connection::new(StrBytes::from_string(client_id.to_owned())),
-            read_buf: Vec::new(),
             versions: BTreeMap::new(),
         };
 
@@ -329,22 +333,22 @@ impl<T: Transport> Broker<T> {
                 return Ok(Connection::decode(&resp)?);
             }
 
-            // Capped so a large `fetch.max.bytes` cannot turn into one
-            // enormous buffer, and floored so the prefix read is not a
-            // four-byte syscall.
-            let want = self.conn.needed().clamp(16 * 1024, MAX_READ);
-            if self.read_buf.len() < want {
-                self.read_buf.resize(want, 0);
-            }
+            // Use 4 KiB while the length prefix is unknown (fits small RPCs in
+            // L1d and avoids over-zeroing on AsyncRead transports), then exact
+            // remaining bytes capped at `MAX_READ` once the length is known.
+            let want = if self.conn.rx_buf_mut().len() < 4 {
+                INITIAL_READ
+            } else {
+                self.conn.needed().clamp(1, MAX_READ)
+            };
 
-            let n = T::read(&mut self.stream, &mut self.read_buf[..want]).await?;
+            let n = T::read_into(&mut self.stream, self.conn.rx_buf_mut(), want).await?;
             if n == 0 {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "broker closed the connection",
                 )));
             }
-            self.conn.push_bytes(&self.read_buf[..n]);
         }
     }
 

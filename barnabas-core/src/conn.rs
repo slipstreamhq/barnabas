@@ -18,12 +18,16 @@
 
 use std::collections::VecDeque;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use kafka_protocol::messages::{ApiKey, RequestHeader, ResponseHeader};
 use kafka_protocol::protocol::{encode_request_header_into_buffer, Decodable, Encodable, StrBytes};
 
-use crate::frame::{self, FrameDecoder};
+use crate::frame::FrameDecoder;
 use crate::{Error, Result};
+
+/// Cap on the reusable TX encode buffer kept on [`Connection`] so one huge
+/// produce batch does not retain a multi-megabyte allocation indefinitely.
+const MAX_REUSE_TX_BUF: usize = 256 * 1024;
 
 /// A request awaiting its response.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +58,7 @@ pub struct Connection {
     next_correlation_id: i32,
     in_flight: VecDeque<Pending>,
     decoder: FrameDecoder,
+    tx_buf: BytesMut,
 }
 
 impl Connection {
@@ -64,6 +69,7 @@ impl Connection {
             next_correlation_id: 0,
             in_flight: VecDeque::new(),
             decoder: FrameDecoder::default(),
+            tx_buf: BytesMut::new(),
         }
     }
 
@@ -80,8 +86,12 @@ impl Connection {
     /// Encode `req` into a framed, ready-to-write buffer and record it as in
     /// flight.
     ///
+    /// Reserves the 4-byte length prefix in place and backpatches it after
+    /// encoding, avoiding a second allocation and full-payload copy.
+    ///
     /// # Errors
-    /// [`Error::Codec`] if encoding fails.
+    /// [`Error::Codec`] if encoding fails, or [`Error::FrameTooLarge`] if the
+    /// encoded body exceeds `i32::MAX`.
     pub fn request<R: Encodable>(
         &mut self,
         api_key: ApiKey,
@@ -97,15 +107,33 @@ impl Connection {
         header.correlation_id = correlation_id;
         header.client_id = Some(self.client_id.clone());
 
-        let mut body = BytesMut::new();
+        self.tx_buf.clear();
+        self.tx_buf.put_slice(&[0u8; 4]);
         // The helper derives the header version from the key and version, which
         // is exactly the thing not to hand-pick.
-        encode_request_header_into_buffer(&mut body, &header)
-            .map_err(|e| Error::Codec(format!("encode header: {e}")))?;
-        req.encode(&mut body, version)
-            .map_err(|e| Error::Codec(format!("encode {api_key:?} v{version}: {e}")))?;
+        if let Err(e) = encode_request_header_into_buffer(&mut self.tx_buf, &header) {
+            self.reset_tx_buf_on_error();
+            return Err(Error::Codec(format!("encode header: {e}")));
+        }
+        if let Err(e) = req.encode(&mut self.tx_buf, version) {
+            self.reset_tx_buf_on_error();
+            return Err(Error::Codec(format!("encode {api_key:?} v{version}: {e}")));
+        }
 
-        let wire = frame::frame(&body)?;
+        let body_len = self.tx_buf.len() - 4;
+        let Ok(len_i32) = i32::try_from(body_len) else {
+            self.reset_tx_buf_on_error();
+            return Err(Error::FrameTooLarge {
+                len: body_len,
+                limit: i32::MAX as usize,
+            });
+        };
+        self.tx_buf[..4].copy_from_slice(&len_i32.to_be_bytes());
+        let wire = self.tx_buf.split().freeze();
+        if wire.len() > MAX_REUSE_TX_BUF || self.tx_buf.capacity() > MAX_REUSE_TX_BUF {
+            self.tx_buf = BytesMut::new();
+        }
+
         self.in_flight.push_back(Pending {
             api_key,
             version,
@@ -114,9 +142,21 @@ impl Connection {
         Ok(wire)
     }
 
+    fn reset_tx_buf_on_error(&mut self) {
+        self.tx_buf.clear();
+        if self.tx_buf.capacity() > MAX_REUSE_TX_BUF {
+            self.tx_buf = BytesMut::new();
+        }
+    }
+
     /// Feed bytes from the socket.
     pub fn push_bytes(&mut self, bytes: &[u8]) {
         self.decoder.push(bytes);
+    }
+
+    /// Mutable access to the receive buffer for zero-copy socket reads.
+    pub fn rx_buf_mut(&mut self) -> &mut BytesMut {
+        self.decoder.buf_mut()
     }
 
     /// How many more bytes the next response needs. See
@@ -189,6 +229,7 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame;
     use kafka_protocol::messages::{ApiVersionsRequest, ApiVersionsResponse};
 
     /// Encode a response the way a broker would, so the tests drive the real
@@ -369,7 +410,7 @@ mod tests {
     }
 
     /// Regression test (#6a): an encode error in `Connection::request` must not
-    /// push a ghost entry onto `in_flight`.
+    /// push a ghost entry onto `in_flight` or leave stale bytes in `tx_buf`.
     #[test]
     fn failed_request_encode_does_not_pollute_in_flight() {
         let mut conn = Connection::new(StrBytes::from_static_str("test"));
@@ -377,5 +418,32 @@ mod tests {
             .request(ApiKey::ApiVersions, 999, &ApiVersionsRequest::default())
             .is_err());
         assert_eq!(conn.in_flight(), 0);
+
+        // Next valid request must produce exact, clean framed bytes matching `frame::frame`.
+        let req = ApiVersionsRequest::default();
+        let wire = conn.request(ApiKey::ApiVersions, 3, &req).unwrap();
+        let mut expected_header = RequestHeader::default();
+        expected_header.request_api_key = ApiKey::ApiVersions as i16;
+        expected_header.request_api_version = 3;
+        expected_header.correlation_id = 2;
+        expected_header.client_id = Some(StrBytes::from_static_str("test"));
+        let mut expected_body = BytesMut::new();
+        encode_request_header_into_buffer(&mut expected_body, &expected_header).unwrap();
+        req.encode(&mut expected_body, 3).unwrap();
+        assert_eq!(wire, frame::frame(&expected_body).unwrap());
+        assert_eq!(conn.in_flight(), 1);
+    }
+
+    #[test]
+    fn rx_buf_mut_direct_writes_decode_response() {
+        let mut conn = Connection::new(StrBytes::from_static_str("test"));
+        let _ = conn
+            .request(ApiKey::ApiVersions, 3, &ApiVersionsRequest::default())
+            .unwrap();
+        let wire = broker_response(ApiKey::ApiVersions, 3, 1, &api_versions_response(3));
+        conn.rx_buf_mut().extend_from_slice(&wire);
+        let resp = conn.next_response().unwrap().expect("response");
+        let decoded: ApiVersionsResponse = Connection::decode(&resp).unwrap();
+        assert_eq!(decoded.api_keys.len(), 3);
     }
 }
