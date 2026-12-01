@@ -81,20 +81,19 @@ async fn a_single_member_is_assigned_every_partition() {
 #[ignore = "needs a Kafka broker on localhost:9092"]
 async fn two_members_split_the_partitions_without_overlap() {
     type SendClassic = ClassicProtocol<dyn barnabas_core::group::Assignor + Send>;
+    type MemberAssignment = Arc<Mutex<Option<(i32, Vec<barnabas_core::group::TopicPartition>)>>>;
 
     let topic = unique("group2");
     let group = unique("g2");
     let mut prod = TestProducer::connect(&broker(), &topic).await;
     prod.create_topic_with_partitions(4).await;
 
-    async fn join_member(
+    async fn run_member(
         client_id: &'static str,
         group: String,
         topic: String,
-    ) -> (
-        Vec<barnabas_core::group::TopicPartition>,
-        SendClassic,
-        barnabas_tokio::Cluster,
+        assignment: MemberAssignment,
+        stop: Arc<AtomicBool>,
     ) {
         let mut cluster =
             barnabas_tokio::Cluster::connect(barnabas_tokio::Tokio, &bootstrap(), client_id)
@@ -104,21 +103,63 @@ async fn two_members_split_the_partitions_without_overlap() {
         proto.set_rebalance_timeout(10_000);
         proto.set_session_timeout(10_000);
 
-        for _ in 0..60 {
-            if let Membership::Assigned(p) = proto.advance(&mut cluster).await.expect("advance") {
-                return (p, proto, cluster);
+        while !stop.load(Ordering::Relaxed) {
+            match proto.advance(&mut cluster).await.expect("advance") {
+                Membership::Assigned(p) => {
+                    let generation = proto.member().generation();
+                    *assignment.lock().unwrap() = Some((generation, p));
+                }
+                Membership::Revoked(_) | Membership::InProgress => {
+                    *assignment.lock().unwrap() = None;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
-        panic!("{client_id} was assigned nothing");
+        proto.leave(&mut cluster).await.expect("leave");
     }
 
-    let task_a = tokio::spawn(join_member("member-a", group.clone(), topic.clone()));
-    let task_b = tokio::spawn(join_member("member-b", group, topic));
+    let stop = Arc::new(AtomicBool::new(false));
+    let state_a: MemberAssignment = Arc::new(Mutex::new(None));
+    let state_b: MemberAssignment = Arc::new(Mutex::new(None));
 
-    let ((assigned_a, mut a, mut cluster_a), (assigned_b, mut b, mut cluster_b)) =
-        tokio::try_join!(task_a, task_b).expect("member tasks");
+    let task_a = tokio::spawn(run_member(
+        "member-a",
+        group.clone(),
+        topic.clone(),
+        Arc::clone(&state_a),
+        Arc::clone(&stop),
+    ));
+    let task_b = tokio::spawn(run_member(
+        "member-b",
+        group,
+        topic,
+        Arc::clone(&state_b),
+        Arc::clone(&stop),
+    ));
 
+    // Keep both members heartbeating and handling rebalances until they settle
+    // on the same generation — otherwise a member that stabilized alone on gen
+    // 1 would stop advancing instead of rebalancing with the second member.
+    let mut settled = None;
+    for _ in 0..200 {
+        let a = state_a.lock().unwrap().clone();
+        let b = state_b.lock().unwrap().clone();
+        if let (Some((gen_a, pa)), Some((gen_b, pb))) = (a, b) {
+            if gen_a >= 0 && gen_a == gen_b && !pa.is_empty() && !pb.is_empty() {
+                settled = Some((pa, pb));
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    tokio::try_join!(task_a, task_b).expect("member tasks");
+
+    let (assigned_a, assigned_b) =
+        settled.expect("two members never stabilized on a shared generation");
     assert!(!assigned_a.is_empty(), "member a was assigned nothing");
     assert!(!assigned_b.is_empty(), "member b was assigned nothing");
 
@@ -128,9 +169,6 @@ async fn two_members_split_the_partitions_without_overlap() {
     all.dedup();
     assert_eq!(all.len(), total, "a partition was assigned to both members");
     assert_eq!(all.len(), 4, "every partition must be assigned to someone");
-
-    a.leave(&mut cluster_a).await.expect("leave a");
-    b.leave(&mut cluster_b).await.expect("leave b");
 }
 
 /// **The whole point, end to end**: subscribe, read, commit, and have a fresh
