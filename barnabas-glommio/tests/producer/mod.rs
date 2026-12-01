@@ -335,7 +335,12 @@ impl TestProducer {
                 .unwrap_or(0);
             match code {
                 0 => return,
-                51 => Self::backoff(attempt).await,
+                // 3 (`UNKNOWN_TOPIC_OR_PARTITION`), 5 (`LEADER_NOT_AVAILABLE`),
+                // 6 (`NOT_LEADER_OR_FOLLOWER`) occur briefly when a follower
+                // txn coordinator lags the KRaft controller's CreateTopics
+                // delta; 14/15 are coordinator warmup; 51 is
+                // `CONCURRENT_TRANSACTIONS`.
+                3 | 5 | 6 | 14 | 15 | 51 => Self::backoff(attempt).await,
                 code => panic!("AddPartitionsToTxn error {code}"),
             }
         }
@@ -419,10 +424,11 @@ impl TestProducer {
                 Some(TransactionalId(StrBytes::from_string(self.txn_id.clone())));
         }
 
-        // Retry on 6 (`NOT_LEADER_OR_FOLLOWER`) after a metadata refresh, which
-        // is `Disposition::RefreshMetadata` — the same thing the library will
-        // do in P2. A freshly created partition reports it for a moment even on
-        // a single-broker cluster, *after* metadata already named a leader.
+        // Retry on 3 (`UNKNOWN_TOPIC_OR_PARTITION`), 5 (`LEADER_NOT_AVAILABLE`),
+        // and 6 (`NOT_LEADER_OR_FOLLOWER`) after a metadata refresh, which is
+        // `Disposition::RefreshMetadata`. A freshly created partition reports
+        // these for a few milliseconds on follower brokers lagging the KRaft
+        // controller, even after controller metadata already named a leader.
         //
         // Resending is safe precisely because the sequence number does not
         // change: that is what the idempotent producer is for, and the broker
@@ -436,7 +442,7 @@ impl TestProducer {
                 .map(|p| p.error_code)
                 .find(|c| *c != 0)
                 .unwrap_or(0);
-            if code != 6 {
+            if !matches!(code, 3 | 5 | 6) {
                 break;
             }
             Self::backoff(attempt).await;
