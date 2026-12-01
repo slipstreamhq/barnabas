@@ -30,17 +30,18 @@ use kafka_protocol::messages::{
         ConsumerProtocolSubscription, TopicPartition as SubscriptionTopicPartition,
     },
     join_group_request::{JoinGroupRequest, JoinGroupRequestProtocol},
+    leave_group_request::MemberIdentity,
     offset_commit_request::{OffsetCommitRequestPartition, OffsetCommitRequestTopic},
     offset_fetch_request::OffsetFetchRequestTopic,
     sync_group_request::{SyncGroupRequest, SyncGroupRequestAssignment},
-    ApiKey, FindCoordinatorRequest, FindCoordinatorResponse, GroupId, HeartbeatRequest,
+    ApiKey, FindCoordinatorResponse, GroupId, HeartbeatRequest,
     HeartbeatResponse, JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse,
     OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse,
     SyncGroupResponse, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 
-use crate::cluster::Cluster;
+use crate::cluster::{find_coordinator_request, parse_find_coordinator_response, Cluster};
 use crate::{Error, Result, Transport};
 
 /// `protocol_type` for a consumer group. The coordinator rejects a member whose
@@ -202,12 +203,6 @@ pub struct ClassicProtocol<A: ?Sized + Assignor = dyn Assignor> {
     coordinator: Option<String>,
     session_timeout_ms: i32,
     rebalance_timeout_ms: i32,
-    /// What the last `advance` reported, so a revocation is announced once.
-    announced_revoked: bool,
-    /// Whether anything was ever assigned. Without it the first join reports a
-    /// revocation, and a caller with a revoke callback runs it for partitions
-    /// it never had.
-    ever_assigned: bool,
 }
 
 impl ClassicProtocol<dyn Assignor> {
@@ -246,8 +241,6 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
             coordinator: None,
             session_timeout_ms: 45_000,
             rebalance_timeout_ms: 300_000,
-            announced_revoked: false,
-            ever_assigned: false,
         }
     }
 
@@ -269,25 +262,27 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
     }
 
     /// The **group** coordinator, which is a different broker from a
-    /// transaction coordinator and is found the same way.
+    /// transaction coordinator and is found over the dedicated coordinator
+    /// connection pool so it never collides with prefetched fetches.
     async fn coordinator_addr<T: Transport>(&mut self, cluster: &mut Cluster<T>) -> Result<String> {
         if let Some(addr) = &self.coordinator {
             return Ok(addr.clone());
         }
-        let mut req = FindCoordinatorRequest::default();
-        req.key = StrBytes::from_string(self.member.group_id().to_owned());
-        req.key_type = 0; // GROUP
+        let group_id = self.member.group_id().to_owned();
 
         // **The first call for a new group is expected to fail.**
         // `__consumer_offsets` is created lazily by this very request, so a
         // fresh cluster answers COORDINATOR_NOT_AVAILABLE until it exists. The
         // transactional producer met the same thing on `__transaction_state`.
         for attempt in 0..COORDINATOR_RETRIES {
-            let resp: FindCoordinatorResponse =
-                cluster.call_any(ApiKey::FindCoordinator, 3, &req).await?;
-            match resp.error_code {
+            let (version, resp): (i16, FindCoordinatorResponse) = cluster
+                .call_any_coordinator_negotiated(ApiKey::FindCoordinator, 3, |v| {
+                    find_coordinator_request(v, &group_id, 0) // 0 = GROUP
+                })
+                .await?;
+            let (code, addr) = parse_find_coordinator_response(version, &resp);
+            match code {
                 codes::NONE => {
-                    let addr = format!("{}:{}", resp.host.as_str(), resp.port);
                     self.coordinator = Some(addr.clone());
                     return Ok(addr);
                 }
@@ -329,9 +324,12 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
             .call_coordinator(&addr, ApiKey::JoinGroup, 7, &req, deadline)
             .await?;
 
-        // Only the leader is given the members, and only it needs to decode
-        // them.
-        let members = if resp.leader == resp.member_id {
+        // Only the leader on a successful join is given the members, and only
+        // it needs to decode them.
+        let members = if resp.error_code == codes::NONE
+            && !resp.member_id.is_empty()
+            && resp.leader == resp.member_id
+        {
             resp.members
                 .iter()
                 .map(|m| decode_subscription(m.member_id.as_str(), &m.metadata))
@@ -458,7 +456,7 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         let mut partitions_per_topic: BTreeMap<String, i32> = BTreeMap::new();
         for topic in members.iter().flat_map(|m| m.topics.iter()) {
             if !partitions_per_topic.contains_key(topic) {
-                let count = cluster.partition_count(topic).await?;
+                let count = cluster.partition_count_via_coordinator(topic).await?;
                 partitions_per_topic.insert(topic.clone(), count);
             }
         }
@@ -524,17 +522,17 @@ impl<T: Transport, A: ?Sized + Assignor> GroupProtocol<T> for ClassicProtocol<A>
             self.coordinator = None;
         }
 
-        if self.member.state() == barnabas_core::member::MemberState::Stable {
-            self.announced_revoked = false;
-            self.ever_assigned = true;
-            return Ok(Membership::Assigned(self.member.assignment().to_vec()));
+        // **Announced whenever partitions were actually lost, and before the
+        // next request goes out.** Works identically for eager revocations
+        // (at heartbeat), cooperative revocations (at SyncGroup), and fencing
+        // (UNKNOWN_MEMBER_ID / FENCED_INSTANCE_ID) without emitting spurious
+        // empty revocations.
+        let lost = self.member.take_lost();
+        if !lost.is_empty() {
+            return Ok(Membership::Revoked(lost));
         }
-        // **Announced once, and before the next request goes out.** The caller
-        // has to stop fetching these partitions now: another member is about to
-        // be told it owns them.
-        if self.ever_assigned && !self.announced_revoked {
-            self.announced_revoked = true;
-            return Ok(Membership::Revoked(self.member.lost().to_vec()));
+        if self.member.state() == barnabas_core::member::MemberState::Stable {
+            return Ok(Membership::Assigned(self.member.assignment().to_vec()));
         }
         Ok(Membership::InProgress)
     }
@@ -583,15 +581,31 @@ impl<T: Transport, A: ?Sized + Assignor> GroupProtocol<T> for ClassicProtocol<A>
             return Ok(());
         }
         let addr = self.coordinator_addr(cluster).await?;
-
-        let mut req = LeaveGroupRequest::default();
-        req.group_id = GroupId(StrBytes::from_string(self.member.group_id().to_owned()));
-        req.member_id = StrBytes::from_string(self.member.member_id().to_owned());
+        let group_id = self.member.group_id().to_owned();
+        let member_id = self.member.member_id().to_owned();
 
         // A failure here costs a rebalance delay, not correctness: the
         // coordinator drops us at the session timeout anyway.
-        let _: std::result::Result<LeaveGroupResponse, Error> = cluster
-            .call_coordinator(&addr, ApiKey::LeaveGroup, 3, &req, COORDINATOR_TIMEOUT)
+        // Note: LeaveGroup v3+ replaced top-level `member_id` with `members`.
+        let _: std::result::Result<(i16, LeaveGroupResponse), Error> = cluster
+            .call_coordinator_negotiated(
+                &addr,
+                ApiKey::LeaveGroup,
+                3,
+                |version| {
+                    let mut req = LeaveGroupRequest::default();
+                    req.group_id = GroupId(StrBytes::from_string(group_id.clone()));
+                    if version >= 3 {
+                        let mut member = MemberIdentity::default();
+                        member.member_id = StrBytes::from_string(member_id.clone());
+                        req.members = vec![member];
+                    } else {
+                        req.member_id = StrBytes::from_string(member_id.clone());
+                    }
+                    req
+                },
+                COORDINATOR_TIMEOUT,
+            )
             .await;
         self.member.on_leave();
         Ok(())
@@ -649,9 +663,25 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         let resp: OffsetCommitResponse = cluster
             .call_coordinator(&addr, ApiKey::OffsetCommit, 8, &req, COORDINATOR_TIMEOUT)
             .await?;
+        let returned_partitions: usize = resp.topics.iter().map(|t| t.partitions.len()).sum();
+        if returned_partitions == 0 {
+            return Err(Error::Missing("OffsetCommit partition result"));
+        }
         for topic in &resp.topics {
             for partition in &topic.partitions {
-                crate::check("OffsetCommit", partition.error_code)?;
+                let code = partition.error_code;
+                if code != codes::NONE {
+                    if matches!(
+                        code,
+                        codes::NOT_COORDINATOR
+                            | codes::COORDINATOR_NOT_AVAILABLE
+                            | codes::COORDINATOR_LOAD_IN_PROGRESS
+                    ) {
+                        self.coordinator = None;
+                    }
+                    self.member.on_commit_error(code);
+                    crate::check("OffsetCommit", code)?;
+                }
             }
         }
         Ok(())

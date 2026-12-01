@@ -28,7 +28,7 @@ use kafka_protocol::messages::{
     produce_request::{PartitionProduceData, TopicProduceData},
     txn_offset_commit_request::{TxnOffsetCommitRequestPartition, TxnOffsetCommitRequestTopic},
     AddOffsetsToTxnResponse, AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, ApiKey,
-    EndTxnRequest, EndTxnResponse, FindCoordinatorRequest, FindCoordinatorResponse, GroupId,
+    EndTxnRequest, EndTxnResponse, FindCoordinatorResponse, GroupId,
     InitProducerIdRequest, InitProducerIdResponse, ProduceRequest, ProduceResponse, ProducerId,
     TopicName, TransactionalId, TxnOffsetCommitRequest, TxnOffsetCommitResponse,
 };
@@ -37,7 +37,7 @@ use kafka_protocol::records::{
     Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
 };
 
-use crate::cluster::Cluster;
+use crate::cluster::{find_coordinator_request, parse_find_coordinator_response, Cluster};
 use crate::{Error, Result, Transport};
 
 /// Attempts for a request whose disposition says "retry" or "re-discover".
@@ -94,6 +94,22 @@ struct Staged {
     since: std::time::Instant,
 }
 
+/// One encoded batch in `pending`, with its sequence range and attempt count.
+struct QueuedBatch {
+    bytes: Bytes,
+    range: SequenceRange,
+    /// Number of times this batch has been put on the wire. Only a retry
+    /// (`attempts >= 2`) may treat `DUPLICATE_SEQUENCE_NUMBER` as already
+    /// persisted; a duplicate on `attempts == 1` is real corruption.
+    attempts: u32,
+}
+
+/// Per-partition outcome of one round in [`Producer::collect_window`].
+enum PartitionOutcome {
+    Broker(ErrorCode),
+    TransportFailed,
+}
+
 /// One broker's address and the partitions its request carried.
 type RoundTarget = (String, Vec<(String, i32)>);
 
@@ -139,7 +155,7 @@ pub struct Producer<T: Transport> {
     round_robin: u32,
     /// Encoded batches waiting to go out, per partition, **in sequence order**.
     /// The order is the invariant the whole pipelining scheme rests on.
-    pending: BTreeMap<(String, i32), VecDeque<Bytes>>,
+    pending: BTreeMap<(String, i32), VecDeque<QueuedBatch>>,
     /// How many `Produce` requests may be in flight on one connection.
     max_in_flight: usize,
     /// Records accumulating per partition, not yet encoded. Empty unless a
@@ -294,19 +310,17 @@ impl<T: Transport> Producer<T> {
             return Ok(String::new());
         };
 
-        let mut req = FindCoordinatorRequest::default();
-        req.key = StrBytes::from_string(txn_id.clone());
-        req.key_type = 1; // TRANSACTION
-
         for attempt in 0..MAX_RETRIES {
-            let resp: FindCoordinatorResponse = self
+            let (version, resp): (i16, FindCoordinatorResponse) = self
                 .cluster
-                .call_any(ApiKey::FindCoordinator, 3, &req)
+                .call_any_negotiated(ApiKey::FindCoordinator, 3, |v| {
+                    find_coordinator_request(v, &txn_id, 1) // 1 = TRANSACTION
+                })
                 .await?;
 
-            let code = ErrorCode(resp.error_code);
+            let (raw_code, addr) = parse_find_coordinator_response(version, &resp);
+            let code = ErrorCode(raw_code);
             if code.is_ok() {
-                let addr = format!("{}:{}", resp.host.as_str(), resp.port);
                 self.coordinator = Some(addr.clone());
                 return Ok(addr);
             }
@@ -409,30 +423,89 @@ impl<T: Transport> Producer<T> {
     }
 
     async fn init_producer_id(&mut self) -> Result<()> {
-        let mut req = InitProducerIdRequest::default();
-        req.transactional_id = self
-            .transactional_id
-            .as_ref()
-            .map(|id| TransactionalId(StrBytes::from_string(id.clone())));
-        req.transaction_timeout_ms = self.timeout_ms;
-        req.producer_id = ProducerId(-1);
-        req.producer_epoch = -1;
+        self.init_producer_id_with(None).await
+    }
 
-        let resp: InitProducerIdResponse = self
-            .coordinator_call(
-                "InitProducerId",
-                ApiKey::InitProducerId,
-                4,
-                &req,
-                |r: &InitProducerIdResponse| r.error_code,
-            )
-            .await?;
+    /// Re-initialize with the current `(producer_id, producer_epoch)` (KIP-360)
+    /// to bump the epoch and reset partition sequences after aborting
+    /// wire-attempted batches whose broker persistence is ambiguous.
+    async fn bump_epoch(&mut self) -> Result<()> {
+        let current = self.state.identity();
+        self.init_producer_id_with(current).await
+    }
 
-        self.state.on_init_producer_id(ProducerIdentity {
-            id: resp.producer_id.0,
-            epoch: resp.producer_epoch,
-        });
-        Ok(())
+    async fn init_producer_id_with(&mut self, current: Option<ProducerIdentity>) -> Result<()> {
+        let txn_id = self.transactional_id.clone();
+        let timeout_ms = self.timeout_ms;
+
+        for attempt in 0..MAX_RETRIES {
+            let addr = self.coordinator_addr().await?;
+            let build = |version: i16| {
+                let mut req = InitProducerIdRequest::default();
+                req.transactional_id = txn_id
+                    .as_ref()
+                    .map(|id| TransactionalId(StrBytes::from_string(id.clone())));
+                req.transaction_timeout_ms = timeout_ms;
+                if version >= 3 {
+                    if let Some(id) = current {
+                        req.producer_id = ProducerId(id.id);
+                        req.producer_epoch = id.epoch;
+                    } else {
+                        req.producer_id = ProducerId(-1);
+                        req.producer_epoch = -1;
+                    }
+                } else {
+                    req.producer_id = ProducerId(-1);
+                    req.producer_epoch = -1;
+                }
+                req
+            };
+            let (_, resp): (i16, InitProducerIdResponse) = if addr.is_empty() {
+                self.cluster
+                    .call_any_negotiated(ApiKey::InitProducerId, 4, build)
+                    .await?
+            } else {
+                self.cluster
+                    .call_at_negotiated(&addr, ApiKey::InitProducerId, 4, build)
+                    .await?
+            };
+
+            let code = ErrorCode(resp.error_code);
+            if code.is_ok() {
+                self.state.on_init_producer_id(ProducerIdentity {
+                    id: resp.producer_id.0,
+                    epoch: resp.producer_epoch,
+                });
+                return Ok(());
+            }
+            match code.disposition() {
+                Disposition::Retry => Self::backoff(attempt).await,
+                Disposition::FindCoordinator => {
+                    self.coordinator = None;
+                    Self::backoff(attempt).await;
+                }
+                Disposition::Fatal => {
+                    self.state.fence();
+                    return Err(Error::Broker {
+                        op: "InitProducerId",
+                        code: code.0,
+                        disposition: Disposition::Fatal,
+                    });
+                }
+                Disposition::RefreshMetadata | Disposition::Ok => {
+                    return Err(Error::Broker {
+                        op: "InitProducerId",
+                        code: code.0,
+                        disposition: code.disposition(),
+                    })
+                }
+            }
+        }
+        Err(Error::Broker {
+            op: "InitProducerId",
+            code: ErrorCode::COORDINATOR_NOT_AVAILABLE.0,
+            disposition: Disposition::Retry,
+        })
     }
 
     // ── transactions ───────────────────────────────────────────────────────
@@ -445,25 +518,62 @@ impl<T: Transport> Producer<T> {
         self.state.begin_transaction().map_err(Error::Producer)
     }
 
-    /// Commit the open transaction.
+    /// Commit the open transaction, flushing every staged and pending batch
+    /// first so no buffered records leak across the transaction boundary.
+    ///
+    /// If a previous `commit_transaction` call was interrupted while awaiting
+    /// `EndTxn`, calling `commit_transaction` again retries the same commit
+    /// idempotently.
     ///
     /// # Errors
-    /// If no transaction is open, or the coordinator rejects the commit.
+    /// If no transaction is open, flushing fails, or the coordinator rejects
+    /// the commit.
     pub async fn commit_transaction(&mut self) -> Result<()> {
-        self.end_transaction(true).await
+        match self.state.state() {
+            barnabas_core::TxnState::Ending => self.end_transaction(true).await,
+            barnabas_core::TxnState::InTransaction => {
+                self.flush().await?;
+                self.end_transaction(true).await
+            }
+            _ => self.end_transaction(true).await,
+        }
     }
 
-    /// Abort the open transaction. Its records stay in the log and are
-    /// filtered by READ_COMMITTED consumers — see `barnabas_core::consumer`.
+    /// Abort the open transaction. Any staged or unsent pending batches are
+    /// dropped so they cannot leak into a subsequent transaction; if any batch
+    /// was already put on the wire before the abort, the producer bumps its
+    /// epoch (KIP-360) after `EndTxn(false)` so sequence tracking stays exact.
     ///
     /// # Errors
     /// As [`Self::commit_transaction`].
     pub async fn abort_transaction(&mut self) -> Result<()> {
-        self.end_transaction(false).await
+        match self.state.state() {
+            barnabas_core::TxnState::Ending => return self.end_transaction(false).await,
+            barnabas_core::TxnState::InTransaction => {}
+            _ => return self.end_transaction(false).await,
+        }
+        self.staged.clear();
+        let dropped = std::mem::take(&mut self.pending);
+        let mut any_attempted = false;
+        for ((topic, partition), queue) in dropped {
+            if queue.iter().any(|b| b.attempts > 0) {
+                any_attempted = true;
+            } else if let Some(first) = queue.front() {
+                self.state
+                    .rewind_unsent(&topic, partition, first.range.base);
+            }
+        }
+        self.end_transaction(false).await?;
+        if any_attempted {
+            self.bump_epoch().await?;
+        }
+        Ok(())
     }
 
     async fn end_transaction(&mut self, committed: bool) -> Result<()> {
-        self.state.end_transaction().map_err(Error::Producer)?;
+        self.state
+            .begin_end_transaction(committed)
+            .map_err(Error::Producer)?;
 
         let identity = self.state.identity().ok_or(Error::Missing("producer id"))?;
         let txn_id = self
@@ -594,20 +704,19 @@ impl<T: Transport> Producer<T> {
         group_id: &str,
         req: &TxnOffsetCommitRequest,
     ) -> Result<()> {
-        let mut find = FindCoordinatorRequest::default();
-        find.key = StrBytes::from_string(group_id.to_owned());
-        find.key_type = 0; // GROUP
-
         let mut addr: Option<String> = None;
         for attempt in 0..MAX_RETRIES {
             let at = match addr.clone() {
                 Some(a) => a,
                 None => {
-                    let resp: FindCoordinatorResponse = self
+                    let (version, resp): (i16, FindCoordinatorResponse) = self
                         .cluster
-                        .call_any(ApiKey::FindCoordinator, 3, &find)
+                        .call_any_negotiated(ApiKey::FindCoordinator, 3, |v| {
+                            find_coordinator_request(v, group_id, 0) // 0 = GROUP
+                        })
                         .await?;
-                    let code = ErrorCode(resp.error_code);
+                    let (raw_code, found_addr) = parse_find_coordinator_response(version, &resp);
+                    let code = ErrorCode(raw_code);
                     if !code.is_ok() {
                         if matches!(
                             code.disposition(),
@@ -622,9 +731,8 @@ impl<T: Transport> Producer<T> {
                             disposition: code.disposition(),
                         });
                     }
-                    let a = format!("{}:{}", resp.host.as_str(), resp.port);
-                    addr = Some(a.clone());
-                    a
+                    addr = Some(found_addr.clone());
+                    found_addr
                 }
             };
 
@@ -632,6 +740,11 @@ impl<T: Transport> Producer<T> {
                 .cluster
                 .call_at(&at, ApiKey::TxnOffsetCommit, 3, req)
                 .await?;
+
+            let returned_partitions: usize = resp.topics.iter().map(|t| t.partitions.len()).sum();
+            if returned_partitions == 0 {
+                return Err(Error::Missing("TxnOffsetCommit partition result"));
+            }
 
             // The error is per partition, so the first non-zero one decides.
             let code = ErrorCode(
@@ -652,7 +765,13 @@ impl<T: Transport> Producer<T> {
                     Self::backoff(attempt).await;
                 }
                 Disposition::Fatal => {
-                    self.state.fence();
+                    // Only producer-level fencing errors make the producer
+                    // unusable. Group errors (ILLEGAL_GENERATION,
+                    // UNKNOWN_MEMBER_ID, etc.) must leave the producer unfenced
+                    // so the caller can abort the transaction and rejoin.
+                    if code.is_producer_fencing() {
+                        self.state.fence();
+                    }
                     return Err(Error::Broker {
                         op: "TxnOffsetCommit",
                         code: code.0,
@@ -711,7 +830,7 @@ impl<T: Transport> Producer<T> {
         // The partition's own error code is nested, so the extractor digs it
         // out — including `CONCURRENT_TRANSACTIONS` (51), which appears
         // whenever a transaction starts right after one ends and is retriable.
-        let _: AddPartitionsToTxnResponse = self
+        let resp: AddPartitionsToTxnResponse = self
             .coordinator_call(
                 "AddPartitionsToTxn",
                 ApiKey::AddPartitionsToTxn,
@@ -727,6 +846,15 @@ impl<T: Transport> Producer<T> {
                 },
             )
             .await?;
+
+        let returned_partitions: usize = resp
+            .results_by_topic_v3_and_below
+            .iter()
+            .map(|t| t.results_by_partition.len())
+            .sum();
+        if returned_partitions < needed.len() {
+            return Err(Error::Missing("AddPartitionsToTxn partition result"));
+        }
 
         for partition in needed {
             self.state.on_enrolled(topic, partition);
@@ -756,9 +884,17 @@ impl<T: Transport> Producer<T> {
         if records.is_empty() {
             return Ok(-1);
         }
+        let target_idx = self
+            .pending
+            .get(&(topic.to_owned(), partition))
+            .map_or(0, VecDeque::len);
         self.enqueue(topic, partition, records).await?;
         let written = self.flush().await?;
-        Ok(written.first().map_or(-1, |(_, _, offset)| *offset))
+        Ok(written
+            .iter()
+            .filter(|(t, p, _)| t == topic && *p == partition)
+            .nth(target_idx)
+            .map_or(-1, |(_, _, offset)| *offset))
     }
 
     /// Queue a batch for `partition` **without sending anything**.
@@ -851,7 +987,15 @@ impl<T: Transport> Producer<T> {
     /// the topic's partition count cannot be learned, or a send that became
     /// ready fails.
     pub async fn produce(&mut self, topic: &str, record: ProducerRecord) -> Result<()> {
-        let partition = self.partition_for(topic, record.key.as_deref()).await?;
+        self.state.check_can_produce().map_err(Error::Producer)?;
+        let count = self.partition_count_waiting(topic).await?;
+        let partition = self
+            .partitioner
+            .partition_for(record.key.as_deref(), count, &mut self.round_robin)
+            .ok_or_else(|| Error::NoLeader {
+                topic: topic.to_owned(),
+                partition: -1,
+            })?;
         self.produce_to(topic, partition, record).await
     }
 
@@ -865,6 +1009,7 @@ impl<T: Transport> Producer<T> {
         partition: i32,
         record: ProducerRecord,
     ) -> Result<()> {
+        self.state.check_can_produce().map_err(Error::Producer)?;
         let bytes = record.key.as_ref().map_or(0, bytes::Bytes::len)
             + record.value.as_ref().map_or(0, bytes::Bytes::len)
             + RECORD_OVERHEAD;
@@ -909,11 +1054,44 @@ impl<T: Transport> Producer<T> {
         self.send_ready().await
     }
 
-    /// Encode and send whatever is full or overdue.
-    ///
-    /// A batch that is merely *partial and recent* stays staged: that is the
-    /// whole point of the linger, and sending it would make the setting
-    /// decorative.
+    /// Enroll and move the specified `keys` from `staged` into `pending`
+    /// without removing any key from `staged` until enrollment and encoding
+    /// have succeeded (cancel-safe and error-safe).
+    async fn promote_staged(&mut self, keys: &[(String, i32)]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        // Group partitions by topic so enrollment is one RPC per topic and
+        // every staged batch stays intact in `self.staged` across `.await`.
+        let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
+        for (topic, partition) in keys {
+            by_topic.entry(topic.as_str()).or_default().push(*partition);
+        }
+        for (topic, partitions) in by_topic {
+            self.enroll_all(topic, &partitions).await?;
+        }
+        for key in keys {
+            let Some(staged) = self.staged.remove(key) else {
+                continue;
+            };
+            if staged.records.is_empty() {
+                continue;
+            }
+            match self.encode_for(&key.0, key.1, &staged.records) {
+                Ok(batch) => {
+                    self.pending.entry(key.clone()).or_default().push_back(batch);
+                }
+                Err(e) => {
+                    self.staged.insert(key.clone(), staged);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode and send whatever is full or overdue, leaving partial recent
+    /// batches on other partitions staged.
     async fn send_ready(&mut self) -> Result<()> {
         let now = std::time::Instant::now();
         let ready: Vec<(String, i32)> = self
@@ -927,13 +1105,8 @@ impl<T: Transport> Producer<T> {
         if ready.is_empty() {
             return Ok(());
         }
-        for (topic, partition) in ready {
-            let Some(staged) = self.staged.remove(&(topic.clone(), partition)) else {
-                continue;
-            };
-            self.enqueue(&topic, partition, &staged.records).await?;
-        }
-        self.flush().await?;
+        self.promote_staged(&ready).await?;
+        self.flush_pending().await?;
         Ok(())
     }
 
@@ -942,24 +1115,22 @@ impl<T: Transport> Producer<T> {
     /// What [`Self::flush`] does first, and what makes "flush" mean everything.
     async fn drain_staged(&mut self) -> Result<()> {
         let keys: Vec<(String, i32)> = self.staged.keys().cloned().collect();
-        for (topic, partition) in keys {
-            let Some(staged) = self.staged.remove(&(topic.clone(), partition)) else {
-                continue;
-            };
-            self.enqueue(&topic, partition, &staged.records).await?;
-        }
-        Ok(())
+        self.promote_staged(&keys).await
     }
 
     /// How many `Produce` requests may be in flight on one connection.
     ///
-    /// Defaults to [`DEFAULT_MAX_IN_FLIGHT`]. One restores strict
-    /// request-response, which is what this client did before pipelining.
+    /// Defaults to [`DEFAULT_MAX_IN_FLIGHT`] (5). Bounded to `1..=5` because
+    /// Kafka's idempotent broker dedup cache holds 5 batches per producer and
+    /// partition. One restores strict request-response.
     ///
     /// # Panics
-    /// If `max` is zero.
+    /// If `max` is outside `1..=DEFAULT_MAX_IN_FLIGHT`.
     pub fn set_max_in_flight(&mut self, max: usize) {
-        assert!(max > 0, "max_in_flight must be at least 1");
+        assert!(
+            (1..=DEFAULT_MAX_IN_FLIGHT).contains(&max),
+            "max_in_flight must be in 1..={DEFAULT_MAX_IN_FLIGHT} for idempotence"
+        );
         self.max_in_flight = max;
     }
 
@@ -980,34 +1151,22 @@ impl<T: Transport> Producer<T> {
         topic: &str,
         partition: i32,
         records: &[ProducerRecord],
-    ) -> Result<Bytes> {
+    ) -> Result<QueuedBatch> {
         let count = i32::try_from(records.len()).map_err(|_| Error::Missing("batch size"))?;
         let range = self
             .state
             .allocate(topic, partition, count)
             .map_err(Error::Producer)?;
-        self.encode_batch(records, range)
+        let bytes = self.encode_batch(records, range)?;
+        Ok(QueuedBatch {
+            bytes,
+            range,
+            attempts: 0,
+        })
     }
 
     /// Send every queued batch, **pipelining up to `max_in_flight` requests per
     /// connection**, and return the base offset each partition was written at.
-    ///
-    /// # How the window stays in sequence
-    ///
-    /// Each partition has a queue of batches already encoded with contiguous
-    /// sequence numbers. Round *r* carries the *r*-th batch of every partition
-    /// that has one, so a broker receives rounds 0, 1, 2… on one connection and
-    /// Kafka processes a connection's requests in order — partition `p`'s
-    /// batches therefore arrive in sequence even though several are in flight.
-    ///
-    /// **The recovery rule is what makes it safe.** Only the *contiguous
-    /// leading run* of successes is removed from a partition's queue. If round
-    /// 2 failed for `p`, then rounds 3 and 4 for `p` are void whatever they
-    /// answered — the broker never wrote round 2, so it rejected them for being
-    /// out of sequence — and they stay queued, in order, to be sent again
-    /// behind the retry of round 2. That is the ordered-window retry the Java
-    /// client performs, and without it a pipelined idempotent producer either
-    /// gaps or duplicates.
     ///
     /// # Errors
     /// If the producer is fenced, or a broker answers with an error that is
@@ -1018,7 +1177,12 @@ impl<T: Transport> Producer<T> {
         // who produces and then flushes gets an empty answer and a batch still
         // sitting in memory, which is the worst possible reading of the word.
         self.drain_staged().await?;
+        self.flush_pending().await
+    }
 
+    /// Flush only batches already encoded in `self.pending` (leaving any
+    /// partial batches in `self.staged` undisturbed).
+    async fn flush_pending(&mut self) -> Result<Vec<(String, i32, i64)>> {
         let mut written: Vec<(String, i32, i64)> = Vec::new();
 
         for attempt in 0..MAX_RETRIES {
@@ -1050,69 +1214,98 @@ impl<T: Transport> Producer<T> {
             }
 
             let depth = self.window_depth(&by_broker);
-            let rounds = self.send_window(&by_broker, depth).await?;
-            let (outcomes, transport_error) = self.collect_window(&rounds).await;
-            if let Some(e) = transport_error {
-                // Whatever succeeded in this window stays queued rather than
-                // being retired on a guess: the window's later rounds are void
-                // once anything in it failed.
-                self.offsets.clear();
-                match e {
-                    // A pooled connection can be closed at any time — a rolling
-                    // upgrade, an idle reaper — and the client only finds out
-                    // by using it. Re-sending is safe: the batches carry their
-                    // original sequence numbers, so anything the broker did
-                    // write is deduplicated rather than doubled.
-                    Error::Io(_) if attempt + 1 < MAX_RETRIES => {
-                        Self::backoff(attempt).await;
-                        continue;
-                    }
-                    // A broker that accepted the request and never answered is
-                    // a different thing, and retrying it would spend the whole
-                    // retry budget waiting on someone who is not talking.
-                    e => return Err(e),
+            let rounds = match self.send_window(&by_broker, depth).await {
+                Ok(rounds) => rounds,
+                Err(Error::Io(_)) if attempt + 1 < MAX_RETRIES => {
+                    self.offsets.clear();
+                    Self::backoff(attempt).await;
+                    continue;
                 }
-            }
+                Err(e) => {
+                    self.offsets.clear();
+                    return Err(e);
+                }
+            };
+            let (outcomes, transport_error) = self.collect_window(&rounds).await;
 
             // `failed_at[p]` is the earliest round that failed for `p`;
             // everything at or after it stays queued.
             let mut failed_at: BTreeMap<(String, i32), usize> = BTreeMap::new();
             let mut needs_refresh = false;
             for (round, results) in outcomes.iter().enumerate() {
-                for (key, code) in results {
-                    if code.is_ok() {
-                        continue;
-                    }
-                    let earlier = failed_at.get(key).copied();
-                    if earlier.is_some() {
-                        // Already broken for this partition. Whatever this
-                        // round says — almost always OUT_OF_ORDER_SEQUENCE —
-                        // is a consequence, not a new fact.
-                        continue;
-                    }
-                    match code.disposition() {
-                        Disposition::RefreshMetadata => {
-                            let (topic, partition) = key;
-                            self.cluster.invalidate(topic, *partition);
-                            needs_refresh = true;
+                for (key, outcome) in results {
+                    match outcome {
+                        PartitionOutcome::TransportFailed => {
+                            failed_at.entry(key.clone()).or_insert(round);
                         }
-                        Disposition::Retry => {}
-                        Disposition::Fatal | Disposition::FindCoordinator | Disposition::Ok => {
-                            // A sequence error with nothing failed before it is
-                            // the real thing: this producer's stream is wrong.
-                            self.state.fence();
-                            return Err(Error::Broker {
-                                op: "Produce",
-                                code: code.0,
-                                disposition: code.disposition(),
-                            });
+                        PartitionOutcome::Broker(code) => {
+                            // Never mask producer-fencing codes behind an
+                            // earlier round's transient error.
+                            if code.is_producer_fencing() {
+                                self.offsets.clear();
+                                self.state.fence();
+                                return Err(Error::Broker {
+                                    op: "Produce",
+                                    code: code.0,
+                                    disposition: code.disposition(),
+                                });
+                            }
+                            if code.is_ok() {
+                                continue;
+                            }
+                            let earlier = failed_at.get(key).copied();
+                            if earlier.is_some() {
+                                // Already broken for this partition. Whatever
+                                // this round says — almost always
+                                // OUT_OF_ORDER_SEQUENCE — is a consequence, not
+                                // a new fact.
+                                continue;
+                            }
+                            // `DUPLICATE_SEQUENCE_NUMBER` on a retry (batch was
+                            // previously put on the wire) means an ambiguous
+                            // earlier attempt already persisted this exact
+                            // batch; retire it without fencing. On a first-ever
+                            // send (`attempts < 2`) it is real corruption.
+                            if *code == ErrorCode::DUPLICATE_SEQUENCE_NUMBER {
+                                let was_retried = self
+                                    .pending
+                                    .get(key)
+                                    .and_then(|q| q.get(round))
+                                    .is_some_and(|b| b.attempts >= 2);
+                                if was_retried {
+                                    continue;
+                                }
+                            }
+                            match code.disposition() {
+                                Disposition::RefreshMetadata => {
+                                    let (topic, partition) = key;
+                                    self.cluster.invalidate(topic, *partition);
+                                    needs_refresh = true;
+                                }
+                                Disposition::Retry => {}
+                                Disposition::Fatal
+                                | Disposition::FindCoordinator
+                                | Disposition::Ok => {
+                                    // A sequence error with nothing failed
+                                    // before it is the real thing: this
+                                    // producer's stream is wrong.
+                                    self.offsets.clear();
+                                    self.state.fence();
+                                    return Err(Error::Broker {
+                                        op: "Produce",
+                                        code: code.0,
+                                        disposition: code.disposition(),
+                                    });
+                                }
+                            }
+                            failed_at.insert(key.clone(), round);
                         }
                     }
-                    failed_at.insert(key.clone(), round);
                 }
             }
 
-            // Retire the contiguous leading run of successes per partition.
+            // Retire the contiguous leading run of successes per partition
+            // (including on healthy brokers even when a sibling broker dropped).
             for (round, results) in outcomes.iter().enumerate() {
                 for (key, _) in results {
                     if failed_at.get(key).is_some_and(|first| round >= *first) {
@@ -1131,6 +1324,16 @@ impl<T: Transport> Producer<T> {
                 }
             }
             self.offsets.clear();
+
+            if let Some(e) = transport_error {
+                match e {
+                    Error::Io(_) if attempt + 1 < MAX_RETRIES => {
+                        Self::backoff(attempt).await;
+                        continue;
+                    }
+                    e => return Err(e),
+                }
+            }
 
             self.pending.retain(|_, queue| !queue.is_empty());
             if self.pending.is_empty() {
@@ -1190,14 +1393,27 @@ impl<T: Transport> Producer<T> {
                     continue;
                 }
                 let req = self.produce_request(&taking, round);
+                // Mark attempted BEFORE awaiting write_all so a partial write
+                // or cancellation still records that bytes may have reached the
+                // broker.
+                for key in &taking {
+                    if let Some(batch) = self.pending.get_mut(key).and_then(|q| q.get_mut(round)) {
+                        batch.attempts = batch.attempts.saturating_add(1);
+                    }
+                }
                 match self.cluster.send_at(ApiKey::Produce, 9, addr, &req).await {
                     Ok(()) => this_round.push((addr.clone(), taking)),
                     Err(e) => {
                         // Whatever already went out is still outstanding and
-                        // must be collected, or the connections are left
-                        // holding answers nobody reads.
-                        rounds.push(this_round);
-                        let _ = self.collect_window(&rounds).await;
+                        // must be drained, or the connections are left holding
+                        // answers nobody reads.
+                        if !this_round.is_empty() {
+                            rounds.push(this_round);
+                        }
+                        if !rounds.is_empty() {
+                            let _ = self.collect_window(&rounds).await;
+                        }
+                        self.offsets.clear();
                         return Err(e);
                     }
                 }
@@ -1212,17 +1428,13 @@ impl<T: Transport> Producer<T> {
 
     /// Read every round's answers, in the order they were sent.
     ///
-    /// Returns, per round, the error code each partition came back with.
-    /// A transport failure — a dropped connection, a broker that never
-    /// answered — is returned rather than folded into a per-partition code.
-    /// Every round is still drained first: the answers are on their way whether
-    /// or not anyone wants them, and leaving them unread desynchronises the
-    /// connection. Retrying a timeout in place would also spin the whole
-    /// retry budget against a broker that is simply not answering.
+    /// Validates strict 1:1 `(topic, partition)` matching against what was
+    /// sent; missing, unexpected, or duplicate partition responses evict the
+    /// connection and surface a codec error.
     async fn collect_window(
         &mut self,
         rounds: &[Vec<RoundTarget>],
-    ) -> (Vec<Vec<((String, i32), ErrorCode)>>, Option<Error>) {
+    ) -> (Vec<Vec<((String, i32), PartitionOutcome)>>, Option<Error>) {
         let mut out = Vec::with_capacity(rounds.len());
         let mut transport_error = None;
 
@@ -1233,33 +1445,57 @@ impl<T: Transport> Producer<T> {
                 .recv_many::<ProduceResponse>(ApiKey::Produce, &addrs)
                 .await;
 
-            let mut codes: Vec<((String, i32), ErrorCode)> = Vec::new();
-            for ((_, keys), response) in sent.iter().zip(responses) {
+            let mut codes: Vec<((String, i32), PartitionOutcome)> = Vec::new();
+            for ((addr, keys), response) in sent.iter().zip(responses) {
                 match response {
                     Ok(resp) => {
+                        let expected: std::collections::BTreeSet<&(String, i32)> =
+                            keys.iter().collect();
+                        let mut seen: BTreeMap<(String, i32), (ErrorCode, i64)> = BTreeMap::new();
+                        let mut malformed = false;
+
                         for topic_response in &resp.responses {
                             let topic = topic_response.name.0.to_string();
                             for part in &topic_response.partition_responses {
                                 let key = (topic.clone(), part.index);
-                                let code = ErrorCode(part.error_code);
-                                if code.is_ok() {
-                                    self.offsets.insert((key.clone(), round), part.base_offset);
+                                if !expected.contains(&key)
+                                    || seen
+                                        .insert(key, (ErrorCode(part.error_code), part.base_offset))
+                                        .is_some()
+                                {
+                                    malformed = true;
                                 }
-                                codes.push((key, code));
+                            }
+                        }
+
+                        if malformed || seen.len() != expected.len() {
+                            self.cluster.evict_connection(addr);
+                            if transport_error.is_none() {
+                                transport_error = Some(Error::Core(barnabas_core::Error::Codec(
+                                    "ProduceResponse partitions did not match request".to_owned(),
+                                )));
+                            }
+                            for key in keys {
+                                codes.push((key.clone(), PartitionOutcome::TransportFailed));
+                            }
+                        } else {
+                            for key in keys {
+                                let (code, base_offset) = seen[key];
+                                if (code.is_ok() || code == ErrorCode::DUPLICATE_SEQUENCE_NUMBER)
+                                    && base_offset >= 0
+                                {
+                                    self.offsets.insert((key.clone(), round), base_offset);
+                                }
+                                codes.push((key.clone(), PartitionOutcome::Broker(code)));
                             }
                         }
                     }
-                    // A failed connection says nothing about which partition is
-                    // at fault. The batches stay queued — their bytes carry
-                    // their original sequence numbers, so re-sending is
-                    // deduplicated by the broker — but the error is the
-                    // caller's to see.
                     Err(e) => {
                         if transport_error.is_none() {
                             transport_error = Some(e);
                         }
                         for key in keys {
-                            codes.push((key.clone(), ErrorCode::REQUEST_TIMED_OUT));
+                            codes.push((key.clone(), PartitionOutcome::TransportFailed));
                         }
                     }
                 }
@@ -1382,7 +1618,10 @@ impl<T: Transport> Producer<T> {
                 // Offsets within a batch are relative; the broker assigns the
                 // real ones and reports the base.
                 offset: i as i64,
-                sequence: range.base + i32::try_from(i).unwrap_or(i32::MAX),
+                sequence: barnabas_core::producer::next_seq(
+                    range.base,
+                    i32::try_from(i).unwrap_or(i32::MAX),
+                ),
                 timestamp: r.timestamp.unwrap_or(now),
                 key: r.key.clone(),
                 value: r.value.clone(),
@@ -1417,7 +1656,7 @@ impl<T: Transport> Producer<T> {
             };
             let mut data = PartitionProduceData::default();
             data.index = key.1;
-            data.records = Some(batch.clone());
+            data.records = Some(batch.bytes.clone());
             by_topic.entry(key.0.clone()).or_default().push(data);
         }
 
@@ -1466,5 +1705,16 @@ mod tests {
     fn producer_records_have_no_sequence_field() {
         let r = ProducerRecord::new(Some(Bytes::from_static(b"k")), None);
         assert_eq!(r.key.as_deref(), Some(&b"k"[..]));
+    }
+
+    /// Regression test (#1): encoding a batch spanning `i32::MAX` must wrap
+    /// per-record sequences modulo `2^31` without panicking or going negative.
+    #[test]
+    fn sequence_numbers_wrap_modulo_2_31_in_encoded_batch() {
+        let base = i32::MAX - 1;
+        let seqs: Vec<i32> = (0..4)
+            .map(|i| barnabas_core::producer::next_seq(base, i))
+            .collect();
+        assert_eq!(seqs, vec![i32::MAX - 1, i32::MAX, 0, 1]);
     }
 }
