@@ -108,6 +108,10 @@ struct World {
     /// Number of `Produce` requests where the broker persists the batch to the
     /// log AND THEN drops the socket before sending the response (ambiguous drop).
     drop_after_persist: usize,
+    /// Optional `(error_code, remaining)` where the broker persists the batch
+    /// to the log AND THEN returns `error_code` (ambiguous append failure such
+    /// as `REQUEST_TIMED_OUT` / `NOT_ENOUGH_REPLICAS_AFTER_APPEND`).
+    persist_then_error: Option<(i16, usize)>,
     /// When true, omit the partition response in the next `ProduceResponse`.
     omit_produce_partition: bool,
     /// Advertised `(api_key, min_version, max_version)` overrides for `ApiVersions`.
@@ -169,6 +173,27 @@ pub fn set_api_versions(versions: Vec<(ApiKey, i16, i16)>) {
 /// Drop the connection AFTER persisting the next `n` `Produce` requests.
 pub fn set_drop_after_persist(n: usize) {
     WORLD.with(|w| w.borrow_mut().drop_after_persist = n);
+}
+
+/// Persist the next `n` `Produce` requests locally, then reply with `code`
+/// (models ambiguous-append failures like `REQUEST_TIMED_OUT`).
+pub fn set_persist_then_error(code: i16, n: usize) {
+    WORLD.with(|w| w.borrow_mut().persist_then_error = Some((code, n)));
+}
+
+/// Wipe broker-side `ProducerStateEntry` (`expected_sequence` and `dedup_window`),
+/// simulating empty state after state expiry or topic recreation.
+pub fn clear_broker_producer_state() {
+    WORLD.with(|w| {
+        let mut world = w.borrow_mut();
+        world.expected_sequence.clear();
+        world.dedup_window.clear();
+    });
+}
+
+/// Push an additional scripted fault dynamically (e.g. after pre-establishing).
+pub fn push_fault(fault: Fault) {
+    WORLD.with(|w| w.borrow_mut().faults.push(fault));
 }
 
 /// Make the next `ProduceResponse` omit its partition response entries.
@@ -1021,6 +1046,18 @@ fn produce_response(
         return r;
     }
 
+    let persist_err = match world.persist_then_error {
+        Some((err_code, rem)) if rem > 0 && code == 0 => {
+            world.persist_then_error = if rem == 1 {
+                None
+            } else {
+                Some((err_code, rem - 1))
+            };
+            Some(err_code)
+        }
+        _ => None,
+    };
+
     // **One response entry per partition in the request.** A broker answers
     // every partition it was asked about, and a client that batches depends on
     // that to know which ones landed.
@@ -1040,9 +1077,11 @@ fn produce_response(
                     let base_sequence = set.records.first().map_or(-1, |r| r.sequence);
                     let count = set.records.len() as i32;
 
-                    // **The sequence check a real broker does**, including the
-                    // 5-batch dedup window and modular 2^31 wraparound.
-                    let expected = world.expected_sequence.entry(partition.index).or_insert(0);
+                    // **Real Apache Kafka 3.9+ `ProducerStateManager` check**:
+                    // When a partition has no `ProducerStateEntry` yet, Kafka
+                    // accepts any non-negative initial `baseSequence` and
+                    // creates the entry from it; once an entry exists, strict
+                    // sequence continuity + 5-batch dedup window apply.
                     let window = world.dedup_window.entry(partition.index).or_default();
                     if let Some(&(_, _, prev_offset)) = window
                         .iter()
@@ -1050,10 +1089,35 @@ fn produce_response(
                     {
                         response.error_code = 46;
                         response.base_offset = prev_offset;
-                    } else if base_sequence != *expected {
-                        response.error_code = if base_sequence < *expected { 46 } else { 45 };
+                    } else if let Some(expected) = world.expected_sequence.get_mut(&partition.index)
+                    {
+                        if base_sequence != *expected {
+                            response.error_code = if base_sequence < *expected { 46 } else { 45 };
+                        } else {
+                            *expected = barnabas_core::producer::next_seq(*expected, count);
+                            let assigned_offset = world.next_offset;
+                            world.next_offset += set.records.len() as i64;
+                            if window.len() == 5 {
+                                window.pop_front();
+                            }
+                            window.push_back((base_sequence, count, assigned_offset));
+                            world.journal.produced.push((
+                                partition.index,
+                                base_sequence,
+                                set.records.len(),
+                            ));
+                            response.base_offset = assigned_offset;
+                            if let Some(err_code) = persist_err {
+                                response.error_code = err_code;
+                            }
+                        }
+                    } else if base_sequence < 0 {
+                        response.error_code = 45;
                     } else {
-                        *expected = barnabas_core::producer::next_seq(*expected, count);
+                        world.expected_sequence.insert(
+                            partition.index,
+                            barnabas_core::producer::next_seq(base_sequence, count),
+                        );
                         let assigned_offset = world.next_offset;
                         world.next_offset += set.records.len() as i64;
                         if window.len() == 5 {
@@ -1066,6 +1130,9 @@ fn produce_response(
                             set.records.len(),
                         ));
                         response.base_offset = assigned_offset;
+                        if let Some(err_code) = persist_err {
+                            response.error_code = err_code;
+                        }
                     }
                 }
             }
