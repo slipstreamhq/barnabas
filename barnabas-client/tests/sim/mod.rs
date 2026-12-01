@@ -736,7 +736,7 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
             encode(api_key, version, &header, &r)
         }
         ApiKey::JoinGroup => {
-            let _req = JoinGroupRequest::decode(&mut buf, version).expect("join group");
+            let req = JoinGroupRequest::decode(&mut buf, version).expect("join group");
             let (err, gen_id, member_id, leader_id) =
                 world.join_queue.pop_front().unwrap_or_else(|| {
                     (
@@ -749,30 +749,50 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
             let mut r = JoinGroupResponse::default();
             r.error_code = fault.unwrap_or(err);
             r.generation_id = gen_id;
-            r.member_id = StrBytes::from_string(member_id);
-            r.leader = StrBytes::from_string(leader_id);
+            r.member_id = StrBytes::from_string(member_id.clone());
+            r.leader = StrBytes::from_string(leader_id.clone());
+            if r.error_code == 0 && !member_id.is_empty() && member_id == leader_id {
+                let mut m = join_group_response::JoinGroupResponseMember::default();
+                m.member_id = StrBytes::from_string(member_id);
+                m.metadata = req
+                    .protocols
+                    .first()
+                    .map(|p| p.metadata.clone())
+                    .unwrap_or_default();
+                r.members = vec![m];
+            }
             encode(api_key, version, &header, &r)
         }
         ApiKey::SyncGroup => {
-            let _req = SyncGroupRequest::decode(&mut buf, version).expect("sync group");
-            let (err, partitions) = world
-                .sync_queue
-                .pop_front()
-                .unwrap_or_else(|| (fault.unwrap_or(0), Vec::new()));
+            let req = SyncGroupRequest::decode(&mut buf, version).expect("sync group");
             let mut r = SyncGroupResponse::default();
-            r.error_code = fault.unwrap_or(err);
-            if r.error_code == 0 {
-                let mut body = consumer_protocol_assignment::ConsumerProtocolAssignment::default();
-                if !partitions.is_empty() {
-                    let mut tp = consumer_protocol_assignment::TopicPartition::default();
-                    tp.topic = TopicName(StrBytes::from_static_str("t"));
-                    tp.partitions = partitions;
-                    body.assigned_partitions = vec![tp];
+            if let Some((err, partitions)) = world.sync_queue.pop_front() {
+                r.error_code = fault.unwrap_or(err);
+                if r.error_code == 0 {
+                    let mut body =
+                        consumer_protocol_assignment::ConsumerProtocolAssignment::default();
+                    if !partitions.is_empty() {
+                        let mut tp = consumer_protocol_assignment::TopicPartition::default();
+                        tp.topic = TopicName(StrBytes::from_static_str("t"));
+                        tp.partitions = partitions;
+                        body.assigned_partitions = vec![tp];
+                    }
+                    let mut blob = BytesMut::new();
+                    blob.extend_from_slice(&2i16.to_be_bytes());
+                    body.encode(&mut blob, 2).expect("encode assignment");
+                    r.assignment = blob.freeze();
                 }
-                let mut blob = BytesMut::new();
-                blob.extend_from_slice(&2i16.to_be_bytes());
-                body.encode(&mut blob, 2).expect("encode assignment");
-                r.assignment = blob.freeze();
+            } else {
+                r.error_code = fault.unwrap_or(0);
+                if r.error_code == 0 {
+                    if let Some(a) = req
+                        .assignments
+                        .iter()
+                        .find(|a| a.member_id == req.member_id)
+                    {
+                        r.assignment = a.assignment.clone();
+                    }
+                }
             }
             encode(api_key, version, &header, &r)
         }
@@ -1012,7 +1032,11 @@ fn metadata_response(world: &World, req: &MetadataRequest, fault: Option<i16>) -
     let mut topic = metadata_response::MetadataResponseTopic::default();
     topic.name = Some(name);
     topic.error_code = fault.unwrap_or(0);
-    topic.partitions = partitions;
+    topic.partitions = if fault.is_some() {
+        Vec::new()
+    } else {
+        partitions
+    };
 
     let mut r = MetadataResponse::default();
     r.controller_id = BrokerId(1);

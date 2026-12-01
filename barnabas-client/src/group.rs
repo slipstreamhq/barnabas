@@ -52,6 +52,12 @@ const CONSUMER_PROTOCOL: &str = "consumer";
 const COORDINATOR_RETRIES: usize = 40;
 const COORDINATOR_BACKOFF: Duration = Duration::from_millis(250);
 
+/// Bounded exponential backoff when a freshly elected group leader queries
+/// topic metadata from a follower broker that lags KRaft delta propagation.
+const METADATA_RETRIES: usize = 40;
+const METADATA_BACKOFF: Duration = Duration::from_millis(5);
+const METADATA_BACKOFF_MAX: Duration = Duration::from_millis(250);
+
 /// Added to the rebalance timeout so the *broker* decides a slow rebalance has
 /// failed, rather than us abandoning a request it is still working on.
 const JOIN_SLACK: Duration = Duration::from_secs(5);
@@ -444,6 +450,39 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         Ok(self.member.on_heartbeat(resp.error_code))
     }
 
+    /// Resolve `topic`'s partition count over the coordinator connection pool,
+    /// backing off briefly when a follower broker lags KRaft metadata
+    /// propagation for a freshly created topic.
+    async fn partition_count_waiting<T: Transport>(
+        cluster: &mut Cluster<T>,
+        topic: &str,
+    ) -> Result<i32> {
+        for attempt in 0..METADATA_RETRIES {
+            match cluster.partition_count_via_coordinator(topic).await {
+                Ok(count) if count > 0 => return Ok(count),
+                Ok(_)
+                | Err(Error::NoLeader { .. })
+                | Err(Error::Broker {
+                    disposition:
+                        barnabas_core::Disposition::RefreshMetadata | barnabas_core::Disposition::Retry,
+                    ..
+                }) if attempt + 1 < METADATA_RETRIES => {
+                    let shift = u32::try_from(attempt).unwrap_or(u32::MAX).min(16);
+                    let delay = METADATA_BACKOFF
+                        .saturating_mul(1u32 << shift)
+                        .min(METADATA_BACKOFF_MAX);
+                    T::sleep(delay).await;
+                }
+                Ok(_) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::NoLeader {
+            topic: topic.to_owned(),
+            partition: -1,
+        })
+    }
+
     /// Compute the assignment as leader, and send it.
     async fn assign_and_sync<T: Transport>(
         &mut self,
@@ -455,7 +494,7 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         let mut partitions_per_topic: BTreeMap<String, i32> = BTreeMap::new();
         for topic in members.iter().flat_map(|m| m.topics.iter()) {
             if !partitions_per_topic.contains_key(topic) {
-                let count = cluster.partition_count_via_coordinator(topic).await?;
+                let count = Self::partition_count_waiting(cluster, topic).await?;
                 partitions_per_topic.insert(topic.clone(), count);
             }
         }
