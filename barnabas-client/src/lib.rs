@@ -77,6 +77,50 @@ pub trait Transport: 'static {
     /// Read into `buf`, returning the byte count. Zero means the peer closed.
     fn read(stream: &mut Self::Stream, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>>;
 
+    /// Read up to `max_bytes` directly into `buf`, returning the byte count
+    /// appended (`0` means the peer closed the connection).
+    ///
+    /// Implementations must leave `buf.len()` unchanged on error or if the
+    /// returned future is dropped before completion (cancel-safe), and must
+    /// never append more than `max_bytes` bytes.
+    ///
+    /// The default implementation grows `buf` behind an inline RAII truncate
+    /// guard and delegates to [`Self::read`]. Runtimes whose stream supports
+    /// reading into uninitialized `BufMut` spare capacity (such as Tokio's
+    /// `AsyncReadExt::read_buf`) can override this to avoid zero-initialising
+    /// the scratch region.
+    fn read_into(
+        stream: &mut Self::Stream,
+        buf: &mut bytes::BytesMut,
+        max_bytes: usize,
+    ) -> impl Future<Output = io::Result<usize>> {
+        async move {
+            struct TruncateGuard<'a> {
+                buf: &'a mut bytes::BytesMut,
+                len: usize,
+            }
+            impl Drop for TruncateGuard<'_> {
+                fn drop(&mut self) {
+                    self.buf.truncate(self.len);
+                }
+            }
+
+            if max_bytes == 0 {
+                return Ok(0);
+            }
+            let start = buf.len();
+            let target = start.checked_add(max_bytes).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "read_into length overflow")
+            })?;
+            buf.resize(target, 0);
+            let mut guard = TruncateGuard { buf, len: start };
+            let n = Self::read(stream, &mut guard.buf[start..target]).await?;
+            let clamped = n.min(max_bytes);
+            guard.len = start + clamped;
+            Ok(clamped)
+        }
+    }
+
     /// Write all of `buf`.
     fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> impl Future<Output = io::Result<()>>;
 
@@ -173,4 +217,86 @@ pub(crate) fn check(op: &'static str, code: i16) -> Result<()> {
         code: code.0,
         disposition: code.disposition(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    enum StubBehavior {
+        Data(Vec<u8>),
+        Err,
+        PendingForever,
+    }
+
+    struct StubTransport;
+    impl Transport for StubTransport {
+        type Stream = StubBehavior;
+
+        async fn connect(&self, _addr: &str) -> io::Result<Self::Stream> {
+            Ok(StubBehavior::Data(Vec::new()))
+        }
+
+        async fn read(stream: &mut Self::Stream, buf: &mut [u8]) -> io::Result<usize> {
+            match stream {
+                StubBehavior::Data(data) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    data.drain(..n);
+                    Ok(n)
+                }
+                StubBehavior::Err => Err(io::Error::new(io::ErrorKind::BrokenPipe, "boom")),
+                StubBehavior::PendingForever => std::future::pending::<io::Result<usize>>().await,
+            }
+        }
+
+        async fn write_all(_stream: &mut Self::Stream, _buf: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn sleep(_dur: Duration) {}
+    }
+
+    fn poll_once<F: Future>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        fut.poll(&mut cx)
+    }
+
+    #[test]
+    fn default_read_into_appends_caps_and_truncates_on_err_or_cancel() {
+        fn assert_send<F: Future + Send>(_: &F) {}
+
+        // 1. Appends after existing bytes and respects max_bytes cap.
+        let mut stream = StubBehavior::Data(b"abcdef".to_vec());
+        let mut buf = bytes::BytesMut::from(&b"pre:"[..]);
+        {
+            let fut = pin!(StubTransport::read_into(&mut stream, &mut buf, 4));
+            assert_send(&*fut);
+            match poll_once(fut) {
+                Poll::Ready(Ok(4)) => {}
+                other => panic!("expected Ready(Ok(4)), got {other:?}"),
+            }
+        }
+        assert_eq!(&buf[..], b"pre:abcd");
+
+        // 2. Truncates back to start on Err.
+        let mut err_stream = StubBehavior::Err;
+        {
+            let fut = pin!(StubTransport::read_into(&mut err_stream, &mut buf, 64));
+            assert!(matches!(poll_once(fut), Poll::Ready(Err(_))));
+        }
+        assert_eq!(&buf[..], b"pre:abcd");
+
+        // 3. Truncates back to start on mid-read drop/cancellation.
+        let mut pending_stream = StubBehavior::PendingForever;
+        {
+            let fut = pin!(StubTransport::read_into(&mut pending_stream, &mut buf, 128));
+            assert!(matches!(poll_once(fut), Poll::Pending));
+            // `fut` is dropped here while Pending -> TruncateGuard restores `buf.len()`.
+        }
+        assert_eq!(&buf[..], b"pre:abcd");
+    }
 }

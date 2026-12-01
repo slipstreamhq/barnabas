@@ -54,8 +54,8 @@ pub type PartitionKey = (String, i32);
 /// What the client knows about the cluster.
 #[derive(Debug, Default)]
 pub struct Metadata {
-    brokers: HashMap<i32, BrokerAddr>,
-    leaders: HashMap<PartitionKey, i32>,
+    brokers: HashMap<i32, (BrokerAddr, String)>,
+    leaders: HashMap<String, HashMap<i32, i32>>,
     /// How many partitions each topic has, as the **response** said — not as
     /// counted from known leaders.
     ///
@@ -93,14 +93,13 @@ impl Metadata {
             self.controller = Some(resp.controller_id.0);
         }
         for broker in &resp.brokers {
-            self.brokers.insert(
-                broker.node_id.0,
-                BrokerAddr {
-                    node_id: broker.node_id.0,
-                    host: broker.host.to_string(),
-                    port: broker.port,
-                },
-            );
+            let addr = BrokerAddr {
+                node_id: broker.node_id.0,
+                host: broker.host.to_string(),
+                port: broker.port,
+            };
+            let formatted = addr.addr();
+            self.brokers.insert(broker.node_id.0, (addr, formatted));
         }
         for topic in &resp.topics {
             if topic.error_code != 0 {
@@ -109,18 +108,23 @@ impl Metadata {
             let Some(name) = topic.name.as_ref() else {
                 continue;
             };
-            self.partition_counts.insert(
-                name.0.to_string(),
-                i32::try_from(topic.partitions.len()).unwrap_or(i32::MAX),
-            );
+            let topic_str = name.0.as_str();
+            let count = i32::try_from(topic.partitions.len()).unwrap_or(i32::MAX);
+            if let Some(entry) = self.partition_counts.get_mut(topic_str) {
+                *entry = count;
+            } else {
+                self.partition_counts.insert(topic_str.to_owned(), count);
+            }
+            let topic_leaders = if let Some(existing) = self.leaders.get_mut(topic_str) {
+                existing
+            } else {
+                self.leaders.entry(topic_str.to_owned()).or_default()
+            };
             for partition in &topic.partitions {
                 if partition.error_code != 0 || partition.leader_id.0 < 0 {
                     continue;
                 }
-                self.leaders.insert(
-                    (name.0.to_string(), partition.partition_index),
-                    partition.leader_id.0,
-                );
+                topic_leaders.insert(partition.partition_index, partition.leader_id.0);
             }
         }
     }
@@ -128,21 +132,41 @@ impl Metadata {
     /// Where to send a request for this partition, if known.
     #[must_use]
     pub fn leader_for(&self, topic: &str, partition: i32) -> Option<&BrokerAddr> {
-        let node = self.leaders.get(&(topic.to_owned(), partition))?;
-        self.brokers.get(node)
+        let node = self.leaders.get(topic)?.get(&partition)?;
+        self.brokers.get(node).map(|(b, _)| b)
+    }
+
+    /// Cached formatted `host:port` of `topic`/`partition`'s leader, without
+    /// allocating or re-formatting.
+    #[must_use]
+    pub fn leader_addr_str(&self, topic: &str, partition: i32) -> Option<&str> {
+        let node = self.leaders.get(topic)?.get(&partition)?;
+        self.brokers.get(node).map(|(_, s)| s.as_str())
     }
 
     /// Look a broker up by node id — how a coordinator, which is named by id
     /// rather than address, is reached.
     #[must_use]
     pub fn broker(&self, node_id: i32) -> Option<&BrokerAddr> {
-        self.brokers.get(&node_id)
+        self.brokers.get(&node_id).map(|(b, _)| b)
+    }
+
+    /// Cached formatted `host:port` for `node_id`.
+    #[must_use]
+    pub fn broker_addr_str(&self, node_id: i32) -> Option<&str> {
+        self.brokers.get(&node_id).map(|(_, s)| s.as_str())
     }
 
     /// The controller, if one has been named and its address is known.
     #[must_use]
     pub fn controller(&self) -> Option<&BrokerAddr> {
-        self.brokers.get(&self.controller?)
+        self.brokers.get(&self.controller?).map(|(b, _)| b)
+    }
+
+    /// Cached formatted `host:port` of the controller, if known.
+    #[must_use]
+    pub fn controller_addr_str(&self) -> Option<&str> {
+        self.brokers.get(&self.controller?).map(|(_, s)| s.as_str())
     }
 
     /// Forget which broker is the controller, after it said it is not.
@@ -152,7 +176,12 @@ impl Metadata {
 
     /// Forget one partition's leader, leaving the rest of the map alone.
     pub fn invalidate_partition(&mut self, topic: &str, partition: i32) {
-        self.leaders.remove(&(topic.to_owned(), partition));
+        if let Some(parts) = self.leaders.get_mut(topic) {
+            parts.remove(&partition);
+            if parts.is_empty() {
+                self.leaders.remove(topic);
+            }
+        }
     }
 
     /// How many partitions this topic has, or 0 if it has never been seen.
@@ -171,12 +200,12 @@ impl Metadata {
     /// count goes down, and it goes down by going away.
     pub fn forget_topic(&mut self, topic: &str) {
         self.partition_counts.remove(topic);
-        self.leaders.retain(|(name, _), _| name != topic);
+        self.leaders.remove(topic);
     }
 
     /// Every broker the client has heard of, for connection cleanup.
     pub fn brokers(&self) -> impl Iterator<Item = &BrokerAddr> {
-        self.brokers.values()
+        self.brokers.values().map(|(b, _)| b)
     }
 
     #[must_use]
@@ -366,5 +395,16 @@ mod tests {
             port: 9092,
         };
         assert_eq!(already.addr(), "[fe80::1]:9092");
+
+        let mut md = Metadata::new();
+        let mut r = response(
+            vec![broker(1, "::1", 9092)],
+            vec![topic("t", 0, vec![partition(0, 1, 0)])],
+        );
+        r.controller_id = BrokerId(1);
+        md.update(&r);
+        assert_eq!(md.leader_addr_str("t", 0), Some("[::1]:9092"));
+        assert_eq!(md.controller_addr_str(), Some("[::1]:9092"));
+        assert_eq!(md.broker_addr_str(1), Some("[::1]:9092"));
     }
 }

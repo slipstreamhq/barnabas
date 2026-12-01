@@ -80,19 +80,30 @@ impl Partitioner {
     }
 }
 
+/// Compile-time IEEE 802.3 reflected CRC-32 lookup table (1 KiB).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// CRC-32 (IEEE 802.3, reflected), which is what librdkafka's `rd_crc32` is.
-///
-/// Bitwise rather than table-driven: a partition is computed once per record
-/// key, not per byte of payload, so the table is not worth the static.
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -169,6 +180,41 @@ mod tests {
     #[test]
     fn crc32_of_empty_is_zero() {
         assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise_reference_across_lengths() {
+        fn bitwise_crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        for b in 0..=255u8 {
+            assert_eq!(crc32(&[b]), bitwise_crc32(&[b]));
+        }
+        let mut buf = Vec::with_capacity(4096);
+        let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+        for len in 0..=64 {
+            assert_eq!(crc32(&buf[..len]), bitwise_crc32(&buf[..len]));
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            buf.push((x >> 24) as u8);
+        }
+        while buf.len() < 4096 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            buf.push((x >> 24) as u8);
+        }
+        assert_eq!(crc32(&buf), bitwise_crc32(&buf));
     }
 
     /// murmur2 has no published check vector, so this pins the two properties

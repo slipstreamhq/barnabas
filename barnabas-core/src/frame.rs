@@ -39,6 +39,12 @@ impl FrameDecoder {
         self.buf.extend_from_slice(bytes);
     }
 
+    /// Mutable access to the receive buffer so a transport can read directly
+    /// from the socket without an intermediate scratch copy.
+    pub fn buf_mut(&mut self) -> &mut BytesMut {
+        &mut self.buf
+    }
+
     /// Bytes held pending a complete frame.
     #[must_use]
     pub fn buffered(&self) -> usize {
@@ -53,15 +59,22 @@ impl FrameDecoder {
     /// — and copies every byte twice. Knowing the length prefix turns that into
     /// a handful of large reads.
     ///
-    /// Returns 4 while the prefix itself is incomplete, since that is what must
-    /// be read before anything else can be known.
+    /// Returns `4 - buffered` while the prefix itself is incomplete, and `0` if
+    /// the buffered prefix already indicates an invalid/oversized frame so the
+    /// caller calls [`Self::next_frame`] immediately instead of reserving more
+    /// memory.
     #[must_use]
     pub fn needed(&self) -> usize {
         if self.buf.len() < 4 {
             return 4 - self.buf.len();
         }
         let len = i32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
-        let len = usize::try_from(len).unwrap_or(0).min(self.max_frame);
+        let Ok(len) = usize::try_from(len) else {
+            return 0;
+        };
+        if len > self.max_frame {
+            return 0;
+        }
         len.saturating_add(4).saturating_sub(self.buf.len())
     }
 
@@ -208,5 +221,22 @@ mod tests {
         dec.push(&i32::MAX.to_be_bytes());
         assert_eq!(dec.needed(), i32::MAX as usize);
         assert!(dec.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn needed_returns_zero_on_invalid_or_oversized_prefix_and_buf_mut_works() {
+        let mut dec = FrameDecoder::new(1024);
+        dec.buf_mut().extend_from_slice(&2048i32.to_be_bytes());
+        assert_eq!(dec.needed(), 0);
+        assert!(matches!(dec.next_frame(), Err(Error::FrameTooLarge { .. })));
+
+        let mut neg = FrameDecoder::new(1024);
+        neg.buf_mut().extend_from_slice(&(-5i32).to_be_bytes());
+        assert_eq!(neg.needed(), 0);
+        assert!(matches!(neg.next_frame(), Err(Error::FrameTooLarge { .. })));
+
+        let mut ok = FrameDecoder::new(1024);
+        ok.buf_mut().extend_from_slice(&frame(b"direct").unwrap());
+        assert_eq!(ok.next_frame().unwrap().as_deref(), Some(&b"direct"[..]));
     }
 }

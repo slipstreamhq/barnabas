@@ -2169,3 +2169,72 @@ fn dropped_consumer_issue_fetch_mid_multi_broker_loop_drains_and_fetches_both() 
         assert_eq!(consumer.position_of("t", 1), Some(3));
     });
 }
+
+/// Regression test (#39): draining > `MAX_RETRIES * max_in_flight` (200)
+/// healthy queued batches across consecutive 5-batch windows must succeed with
+/// ZERO backoff sleeps and no false `NoLeader` error.
+#[test]
+fn flush_drains_deep_queue_past_retry_limit_without_backoff() {
+    start(Vec::new());
+
+    const TOTAL_BATCHES: usize = 250;
+    drive(async {
+        let mut producer = Producer::<Sim>::idempotent(Sim, &bootstrap(), "sim")
+            .await
+            .expect("idempotent producer");
+        for _ in 0..TOTAL_BATCHES {
+            producer
+                .enqueue("t", 0, &records(1))
+                .await
+                .expect("enqueue");
+        }
+        let written = producer
+            .flush()
+            .await
+            .expect("deep queue flush must succeed");
+        assert_eq!(written.len(), TOTAL_BATCHES);
+    });
+
+    let j = journal();
+    assert_eq!(j.produced.len(), TOTAL_BATCHES);
+    for (i, &(part, seq, count)) in j.produced.iter().enumerate() {
+        assert_eq!((part, seq, count), (0, i as i32, 1));
+    }
+    assert_eq!(
+        j.sleeps, 0,
+        "healthy multi-window drain must not invoke retry backoff sleep"
+    );
+}
+
+/// Verify tunable fetch budgets (`max_partition_bytes`, `max_response_bytes`,
+/// `min_bytes`) configured via builder and setters appear verbatim on the wire.
+#[test]
+fn consumer_tunable_fetch_budgets_propagate_to_wire() {
+    start(Vec::new());
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::builder(Sim)
+            .bootstrap(bootstrap())
+            .client_id("sim-budgets")
+            .assign("t", 0, barnabas_client::StartOffset::At(0))
+            .prefetch(false)
+            .max_partition_bytes(123_456)
+            .max_response_bytes(654_321)
+            .min_bytes(42)
+            .build()
+            .await
+            .expect("builder");
+
+        let _ = consumer.poll().await.expect("poll 1");
+        consumer.set_max_partition_bytes(222_222);
+        consumer.set_max_response_bytes(888_888);
+        consumer.set_min_bytes(99);
+        let _ = consumer.poll().await.expect("poll 2");
+    });
+
+    let j = journal();
+    assert_eq!(
+        j.fetch_budgets,
+        vec![(42, 654_321, Some(123_456)), (99, 888_888, Some(222_222))]
+    );
+}
