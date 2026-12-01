@@ -1361,8 +1361,9 @@ impl<T: Transport> Producer<T> {
     async fn flush_pending(&mut self) -> Result<Vec<(String, i32, i64)>> {
         self.cleanup_cancelled_window();
         let mut written: Vec<(String, i32, i64)> = Vec::new();
+        let mut attempt: usize = 0;
 
-        for attempt in 0..MAX_RETRIES {
+        loop {
             self.prune_pending();
             if self.pending.is_empty() {
                 written.sort_unstable();
@@ -1387,11 +1388,12 @@ impl<T: Transport> Producer<T> {
                 }
             }
             if by_broker.is_empty() {
-                if !unroutable || attempt + 1 == MAX_RETRIES {
+                if !unroutable || attempt + 1 >= MAX_RETRIES {
                     let (topic, partition) = self.first_pending_key();
                     return Err(Error::NoLeader { topic, partition });
                 }
                 Self::backoff(attempt).await;
+                attempt += 1;
                 continue;
             }
 
@@ -1403,6 +1405,7 @@ impl<T: Transport> Producer<T> {
                     self.in_window = false;
                     self.offsets.clear();
                     Self::backoff(attempt).await;
+                    attempt += 1;
                     continue;
                 }
                 Err(e) => {
@@ -1491,6 +1494,7 @@ impl<T: Transport> Producer<T> {
 
             // Retire the contiguous leading run of successes per partition
             // (including on healthy brokers even when a sibling broker dropped).
+            let mut retired = 0usize;
             for (round, results) in outcomes.iter().enumerate() {
                 for (key, _) in results {
                     if failed_at.get(key).is_some_and(|first| round >= *first) {
@@ -1498,6 +1502,7 @@ impl<T: Transport> Producer<T> {
                     }
                     if let Some(queue) = self.pending_get_mut(&key.0, key.1) {
                         if queue.pop_front().is_some() {
+                            retired += 1;
                             let offset = self
                                 .offsets
                                 .get(&(key.clone(), round))
@@ -1514,6 +1519,7 @@ impl<T: Transport> Producer<T> {
                 match e {
                     Error::Io(_) if attempt + 1 < MAX_RETRIES => {
                         Self::backoff(attempt).await;
+                        attempt += 1;
                         continue;
                     }
                     e => return Err(e),
@@ -1531,11 +1537,20 @@ impl<T: Transport> Producer<T> {
                     self.cluster.refresh_metadata(&topic).await?;
                 }
             }
+            if failed_at.is_empty() && !unroutable && retired > 0 {
+                // Healthy window drained cleanly and more batches remain queued
+                // beyond `max_in_flight`: continue immediately without sleeping
+                // or consuming retry attempts.
+                attempt = 0;
+                continue;
+            }
+            if attempt + 1 >= MAX_RETRIES {
+                let (topic, partition) = self.first_pending_key();
+                return Err(Error::NoLeader { topic, partition });
+            }
             Self::backoff(attempt).await;
+            attempt += 1;
         }
-
-        let (topic, partition) = self.first_pending_key();
-        Err(Error::NoLeader { topic, partition })
     }
 
     /// How many rounds this window will have: the longest queue, capped.
