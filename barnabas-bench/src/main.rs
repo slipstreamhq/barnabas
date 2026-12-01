@@ -431,7 +431,7 @@ async fn consume_inner<T: Transport>(
 ) -> Duration {
     // **One consumer for every partition.** All eight travel in one
     // Fetch to the broker that leads them, over one connection.
-    let mut consumer = Consumer::new(
+    let mut consumer = Consumer::<T>::new(
         transport,
         &brokers(),
         "bench",
@@ -517,7 +517,7 @@ async fn consume_per_partition_inner<T: Transport + Copy>(
 ) -> Duration {
     let mut consumers = Vec::new();
     for partition in 0..PARTITIONS {
-        let mut consumer = Consumer::for_partition(
+        let mut consumer = Consumer::<T>::for_partition(
             transport,
             &brokers(),
             "bench",
@@ -784,19 +784,20 @@ fn barnabas_produce_compressed(
 
 /// Produce with a bounded window of requests in flight per connection.
 ///
-/// The caller enqueues `window` batches and flushes them together, which is the
-/// only way to have more than one write outstanding — `send` awaits, so it can
-/// never have two.
+/// The caller enqueues `flush_every` batches and flushes them together while
+/// keeping `max_in_flight` requests outstanding per connection (capped at
+/// Kafka's idempotent limit of 5).
 async fn produce_pipelined_inner<T: Transport>(
     transport: T,
     topic: &str,
     cell: &Cell,
-    in_flight: usize,
+    max_in_flight: usize,
+    flush_every: usize,
 ) -> Duration {
     let mut producer = Producer::idempotent(transport, &brokers(), "bench")
         .await
         .expect("producer");
-    producer.set_max_in_flight(in_flight);
+    producer.set_max_in_flight(max_in_flight);
 
     let value = payload(cell.value_bytes);
     let batch: Vec<ProducerRecord> = (0..cell.batch)
@@ -814,7 +815,7 @@ async fn produce_pipelined_inner<T: Transport>(
             .await
             .expect("enqueue");
         queued += 1;
-        if queued == in_flight {
+        if queued == flush_every {
             producer.flush().await.expect("flush");
             queued = 0;
         }
@@ -829,20 +830,23 @@ fn barnabas_produce_pipelined(
     rt: RuntimeKind,
     topic: &str,
     cell: &Cell,
-    in_flight: usize,
+    max_in_flight: usize,
+    flush_every: usize,
 ) -> Duration {
     match rt {
         RuntimeKind::Glommio => run_glommio(produce_pipelined_inner(
             barnabas_glommio::Glommio,
             topic,
             cell,
-            in_flight,
+            max_in_flight,
+            flush_every,
         )),
         RuntimeKind::Tokio => run_tokio(produce_pipelined_inner(
             barnabas_tokio::Tokio,
             topic,
             cell,
-            in_flight,
+            max_in_flight,
+            flush_every,
         )),
     }
 }
@@ -864,7 +868,7 @@ async fn end_to_end_inner<T: Transport + Copy>(
         .await
         .expect("producer");
 
-    let mut consumer = Consumer::for_partition(
+    let mut consumer = Consumer::<T>::for_partition(
         transport,
         &brokers(),
         "bench-e2e-consumer",
@@ -938,7 +942,7 @@ async fn idle_polls_inner<T: Transport>(
     polls: usize,
     incremental: bool,
 ) -> Duration {
-    let mut consumer = Consumer::new(
+    let mut consumer = Consumer::<T>::new(
         transport,
         &brokers(),
         "bench-idle",
@@ -2470,6 +2474,7 @@ fn main() {
                     RuntimeKind::Glommio,
                     &t,
                     &one,
+                    barnabas_client::producer::DEFAULT_MAX_IN_FLIGHT,
                     window,
                 ));
                 if window == 1 {
@@ -2486,6 +2491,7 @@ fn main() {
                     RuntimeKind::Tokio,
                     &t,
                     &one,
+                    barnabas_client::producer::DEFAULT_MAX_IN_FLIGHT,
                     window,
                 ));
                 if window == 1 {
@@ -2513,7 +2519,7 @@ fn main() {
         };
         let mut g_single = None;
         let mut t_single = None;
-        for in_flight in [1usize, 2, 5, 10] {
+        for in_flight in [1usize, 2, 5] {
             let glommio = if rt_mode.glommio() {
                 let t = topic("plg");
                 create_topic(&t);
@@ -2521,6 +2527,7 @@ fn main() {
                     RuntimeKind::Glommio,
                     &t,
                     &cell,
+                    in_flight,
                     in_flight,
                 ));
                 if in_flight == 1 {
@@ -2537,6 +2544,7 @@ fn main() {
                     RuntimeKind::Tokio,
                     &t,
                     &cell,
+                    in_flight,
                     in_flight,
                 ));
                 if in_flight == 1 {

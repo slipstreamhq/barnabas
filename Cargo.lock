@@ -77,7 +77,7 @@ dependencies = [
  "bytes",
  "chrono",
  "crc32c",
- "glommio-ng",
+ "glommio",
  "kafka-protocol",
  "rdkafka",
  "rskafka",
@@ -152,12 +152,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
-name = "bencher"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dfdb4953a096c551ce9ace855a604d702e6e62d77fac690575ae347571717f5"
-
-[[package]]
 name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -180,12 +174,6 @@ name = "bitflags"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
-
-[[package]]
-name = "bitmaps"
-version = "3.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1d084b0137aaa901caf9f1e8b21daa6aa24d41cd806e111335541eff9683bd6"
 
 [[package]]
 name = "block-buffer"
@@ -265,15 +253,6 @@ dependencies = [
  "glob",
  "libc",
  "libloading",
-]
-
-[[package]]
-name = "concurrent-queue"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
-dependencies = [
- "crossbeam-utils",
 ]
 
 [[package]]
@@ -678,54 +657,6 @@ dependencies = [
 name = "glommio-macros"
 version = "0.12.0"
 source = "git+https://github.com/glommio/glommio?branch=main#ab333f27d85ee15c7027235c216961106a639afe"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "glommio-ng"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95bccf930e7b78d67c6466cb1e585c6045da72b5e39c79d56bef2e5a8b3e4511"
-dependencies = [
- "ahash",
- "backtrace",
- "bencher",
- "bitflags",
- "bitmaps",
- "buddy-alloc",
- "concurrent-queue",
- "crossbeam",
- "enclose",
- "flume",
- "futures-lite",
- "glommio-ng-macros",
- "intrusive-collections",
- "io-uring",
- "lazy_static",
- "libc",
- "log",
- "nix",
- "pin-project-lite",
- "rlimit",
- "rustc_version",
- "scoped-tls",
- "scopeguard",
- "signal-hook",
- "sketches-ddsketch",
- "smallvec",
- "socket2",
- "tracing",
- "typenum",
-]
-
-[[package]]
-name = "glommio-ng-macros"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fba7f0ed3085a23dcb1c888e8962f7f39a7a15bf893753842c573355e99b15b0"
 dependencies = [
  "proc-macro2",
  "quote",
