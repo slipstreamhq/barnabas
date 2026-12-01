@@ -468,3 +468,419 @@ fn producing_outside_a_transaction_is_refused() {
         );
     });
 }
+
+/// **Compression, both directions.** All four of Kafka's codecs plus `None`.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn every_compression_codec_round_trips() {
+    run(|| async {
+        use barnabas_tokio::CompressionCodec;
+
+        for codec in [
+            CompressionCodec::None,
+            CompressionCodec::Gzip,
+            CompressionCodec::Snappy,
+            CompressionCodec::Lz4,
+            CompressionCodec::Zstd,
+        ] {
+            let topic = unique("compress");
+            make_topic(&topic).await;
+
+            let mut producer =
+                Producer::idempotent(barnabas_tokio::Tokio, &bootstrap(), "barnabas-test")
+                    .await
+                    .expect("producer");
+            producer.set_compression(codec);
+            producer
+                .send(&topic, 0, &records(&["a", "b", "c"]))
+                .await
+                .unwrap_or_else(|e| panic!("send with {codec:?}: {e}"));
+
+            assert_eq!(
+                read_all(&topic, 3, IsolationLevel::ReadCommitted).await,
+                vec!["a", "b", "c"],
+                "{codec:?} did not round trip"
+            );
+        }
+    });
+}
+
+// ── exactly-once with a consumer group ─────────────────────────────────────
+
+async fn drain(
+    consumer: &mut Consumer,
+    mut seen: Vec<(i32, String)>,
+    want: usize,
+) -> Vec<(i32, String)> {
+    for _ in 0..200 {
+        for group in consumer.poll().await.expect("poll") {
+            for record in group.iter() {
+                seen.push((
+                    group.partition,
+                    String::from_utf8_lossy(&record.value().expect("value")).into_owned(),
+                ));
+            }
+        }
+        if seen.len() >= want {
+            break;
+        }
+    }
+    seen
+}
+
+async fn joined(group: &str, topic: &str, client_id: &str) -> (Consumer, Vec<(i32, String)>) {
+    let mut consumer = Consumer::new(
+        barnabas_tokio::Tokio,
+        &bootstrap(),
+        client_id,
+        IsolationLevel::ReadCommitted,
+    )
+    .await
+    .expect("consumer");
+    consumer.set_max_wait(Duration::from_millis(100));
+    consumer
+        .subscribe(
+            group,
+            vec![topic.to_owned()],
+            Box::new(barnabas_core::group::RangeAssignor),
+            EARLIEST,
+        )
+        .await
+        .expect("subscribe");
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        for group in consumer.poll().await.expect("poll") {
+            for record in group.iter() {
+                seen.push((
+                    group.partition,
+                    String::from_utf8_lossy(&record.value().expect("value")).into_owned(),
+                ));
+            }
+        }
+        if consumer.assignments().count() > 0 {
+            return (consumer, seen);
+        }
+    }
+    panic!("never assigned a partition");
+}
+
+/// **Consume-transform-produce, exactly once.**
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn exactly_once_commits_offsets_with_the_output() {
+    run(|| async {
+        let input = unique("eos-in");
+        let output = unique("eos-out");
+        let group = unique("eos-group");
+        make_topic_with_partitions(&input, 2).await;
+        make_topic(&output).await;
+
+        let mut source = Producer::idempotent(barnabas_tokio::Tokio, &bootstrap(), "barnabas-test")
+            .await
+            .expect("source producer");
+        source
+            .send(&input, 0, &records(&["a", "b"]))
+            .await
+            .expect("p0");
+        source
+            .send(&input, 1, &records(&["c", "d"]))
+            .await
+            .expect("p1");
+
+        let (mut consumer, prefetched) = joined(&group, &input, "eos-1").await;
+        let mut producer = Producer::transactional(
+            barnabas_tokio::Tokio,
+            &bootstrap(),
+            "barnabas-test",
+            &unique("tid"),
+        )
+        .await
+        .expect("transactional producer");
+
+        let seen = drain(&mut consumer, prefetched, 4).await;
+        assert_eq!(seen.len(), 4, "the input should be readable: {seen:?}");
+
+        producer.begin_transaction().expect("begin");
+        let transformed: Vec<ProducerRecord> = seen
+            .iter()
+            .map(|(_, value)| ProducerRecord::new(None, Some(Bytes::from(format!("{value}!")))))
+            .collect();
+        producer
+            .send(&output, 0, &transformed)
+            .await
+            .expect("send output");
+
+        let metadata = consumer.group_metadata().expect("stable member");
+        producer
+            .send_offsets_to_transaction(&consumer.positions(), &metadata)
+            .await
+            .expect("send offsets");
+        producer.commit_transaction().await.expect("commit");
+
+        let mut written = read_all(&output, 4, IsolationLevel::ReadCommitted).await;
+        written.sort();
+        assert_eq!(written, vec!["a!", "b!", "c!", "d!"]);
+
+        consumer.unsubscribe().await.expect("leave");
+
+        let (mut next, prefetched) = joined(&group, &input, "eos-2").await;
+        let leftover = drain(&mut next, prefetched, 1).await;
+        assert!(
+            leftover.is_empty(),
+            "the transaction committed the offsets, so nothing should be left: {leftover:?}"
+        );
+        next.unsubscribe().await.expect("leave 2");
+    });
+}
+
+/// An aborted transaction takes its offsets down with it.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn an_aborted_transaction_does_not_commit_offsets() {
+    run(|| async {
+        let input = unique("eos-abort-in");
+        let output = unique("eos-abort-out");
+        let group = unique("eos-abort-group");
+        make_topic(&input).await;
+        make_topic(&output).await;
+
+        let mut source = Producer::idempotent(barnabas_tokio::Tokio, &bootstrap(), "barnabas-test")
+            .await
+            .expect("source producer");
+        source
+            .send(&input, 0, &records(&["x", "y"]))
+            .await
+            .expect("seed");
+
+        let (mut consumer, prefetched) = joined(&group, &input, "abort-1").await;
+        let mut producer = Producer::transactional(
+            barnabas_tokio::Tokio,
+            &bootstrap(),
+            "barnabas-test",
+            &unique("tid"),
+        )
+        .await
+        .expect("transactional producer");
+
+        let seen = drain(&mut consumer, prefetched, 2).await;
+        assert_eq!(seen.len(), 2);
+
+        producer.begin_transaction().expect("begin");
+        producer
+            .send(&output, 0, &records(&["doomed"]))
+            .await
+            .expect("send output");
+        let metadata = consumer.group_metadata().expect("stable member");
+        producer
+            .send_offsets_to_transaction(&consumer.positions(), &metadata)
+            .await
+            .expect("send offsets");
+        producer.abort_transaction().await.expect("abort");
+
+        consumer.unsubscribe().await.expect("leave");
+
+        let (mut next, prefetched) = joined(&group, &input, "abort-2").await;
+        let again = drain(&mut next, prefetched, 2).await;
+        let values: Vec<String> = again.into_iter().map(|(_, v)| v).collect();
+        assert_eq!(
+            values,
+            vec!["x", "y"],
+            "the abort discarded the offsets, so the input must be read again"
+        );
+        next.unsubscribe().await.expect("leave 2");
+    });
+}
+
+/// Offsets cannot be sent outside a transaction.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn sending_offsets_outside_a_transaction_is_rejected() {
+    run(|| async {
+        let topic = unique("eos-guard");
+        let group = unique("eos-guard-group");
+        make_topic(&topic).await;
+
+        let (mut consumer, _) = joined(&group, &topic, "guard-1").await;
+        let mut producer = Producer::transactional(
+            barnabas_tokio::Tokio,
+            &bootstrap(),
+            "barnabas-test",
+            &unique("tid"),
+        )
+        .await
+        .expect("transactional producer");
+
+        let metadata = consumer.group_metadata().expect("stable member");
+        let mut offsets = std::collections::BTreeMap::new();
+        offsets.insert(
+            barnabas_core::group::TopicPartition::new(topic.clone(), 0),
+            0,
+        );
+
+        let result = producer
+            .send_offsets_to_transaction(&offsets, &metadata)
+            .await;
+        assert!(result.is_err(), "no transaction is open");
+
+        consumer.unsubscribe().await.expect("leave");
+    });
+}
+
+// ── the accumulator ────────────────────────────────────────────────────────
+
+/// With a linger set, single records coalesce into **one** batch, and a flush
+/// sends whatever is still partial.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn lingering_coalesces_single_records_into_one_batch() {
+    run(|| async {
+        let topic = unique("linger");
+        make_topic(&topic).await;
+
+        let mut producer =
+            Producer::idempotent(barnabas_tokio::Tokio, &bootstrap(), "barnabas-test")
+                .await
+                .expect("producer");
+        producer.set_linger(Duration::from_secs(30));
+
+        for i in 0..5 {
+            producer
+                .produce_to(
+                    &topic,
+                    0,
+                    ProducerRecord::new(None, Some(Bytes::from(format!("r{i}")))),
+                )
+                .await
+                .expect("produce");
+        }
+
+        assert_eq!(producer.queued(), 1, "one partition staged, unsent");
+
+        producer.flush().await.expect("flush");
+        assert_eq!(producer.queued(), 0);
+
+        let written = read_all(&topic, 5, IsolationLevel::ReadCommitted).await;
+        assert_eq!(written, vec!["r0", "r1", "r2", "r3", "r4"]);
+    });
+}
+
+/// A batch that reaches `batch_size` is sent without waiting for the linger.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn a_full_batch_does_not_wait_for_the_linger() {
+    run(|| async {
+        let topic = unique("batchsize");
+        make_topic(&topic).await;
+
+        let mut producer =
+            Producer::idempotent(barnabas_tokio::Tokio, &bootstrap(), "barnabas-test")
+                .await
+                .expect("producer");
+        producer.set_linger(Duration::from_secs(30));
+        producer.set_batch_size(64);
+
+        for i in 0..8 {
+            producer
+                .produce_to(
+                    &topic,
+                    0,
+                    ProducerRecord::new(None, Some(Bytes::from(format!("value-{i}")))),
+                )
+                .await
+                .expect("produce");
+        }
+
+        assert_eq!(producer.queued(), 1, "a partial batch remains");
+        let early = read_all(&topic, 6, IsolationLevel::ReadCommitted).await;
+        assert_eq!(early.len(), 6, "full batches went out on their own");
+
+        producer.flush().await.expect("flush");
+        let all = read_all(&topic, 8, IsolationLevel::ReadCommitted).await;
+        assert_eq!(all.len(), 8);
+    });
+}
+
+/// `tick` sends an overdue batch, and `linger_deadline` says when that is.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn tick_sends_what_the_linger_has_made_due() {
+    run(|| async {
+        let topic = unique("tick");
+        make_topic(&topic).await;
+
+        let mut producer =
+            Producer::idempotent(barnabas_tokio::Tokio, &bootstrap(), "barnabas-test")
+                .await
+                .expect("producer");
+        producer.set_linger(Duration::from_millis(150));
+
+        assert!(producer.linger_deadline().is_none(), "nothing staged yet");
+        producer
+            .produce_to(
+                &topic,
+                0,
+                ProducerRecord::new(None, Some(Bytes::from("late"))),
+            )
+            .await
+            .expect("produce");
+        let deadline = producer.linger_deadline().expect("a deadline once staged");
+        assert_eq!(producer.queued(), 1, "still waiting");
+
+        producer.tick().await.expect("early tick");
+        assert_eq!(producer.queued(), 1, "not due yet");
+
+        tokio::time::sleep(deadline.saturating_duration_since(std::time::Instant::now())).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        producer.tick().await.expect("tick");
+        assert_eq!(producer.queued(), 0, "due, so sent");
+
+        assert_eq!(
+            read_all(&topic, 1, IsolationLevel::ReadCommitted).await,
+            vec!["late"]
+        );
+    });
+}
+
+/// `produce` picks the partition from the key, the same way `send_keyed` does:
+/// equal keys land together.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn produce_places_records_by_key() {
+    run(|| async {
+        let topic = unique("produce-key");
+        make_topic_with_partitions(&topic, 3).await;
+
+        let mut producer =
+            Producer::idempotent(barnabas_tokio::Tokio, &bootstrap(), "barnabas-test")
+                .await
+                .expect("producer");
+        producer.set_linger(Duration::from_secs(30));
+
+        let expected = producer
+            .partition_for(&topic, Some(b"same"))
+            .await
+            .expect("partition for key");
+
+        for i in 0..4 {
+            producer
+                .produce(
+                    &topic,
+                    ProducerRecord::new(
+                        Some(Bytes::from_static(b"same")),
+                        Some(Bytes::from(format!("v{i}"))),
+                    ),
+                )
+                .await
+                .expect("produce");
+        }
+        assert_eq!(
+            producer.queued(),
+            1,
+            "one key means one partition means one staged batch"
+        );
+
+        let written = producer.flush().await.expect("flush");
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].1, expected, "the key decided the partition");
+    });
+}

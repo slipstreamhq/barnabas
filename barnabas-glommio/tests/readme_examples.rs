@@ -265,3 +265,32 @@ async fn readme_topic_expansion() {
         eprintln!("{topic} grew from {before} to {after}");
     }
 }
+
+#[cfg(feature = "tls")]
+#[allow(dead_code)]
+#[glommio::main]
+async fn readme_tls() {
+    use barnabas_glommio::tls::{
+        GlommioTls, RootCertStore, TlsAdmin, TlsCluster, TlsConsumer, TlsProducer,
+    };
+
+    let tls = GlommioTls::new();
+    let _custom = GlommioTls::with_roots(RootCertStore::empty());
+    let _cluster = TlsCluster::connect(tls.clone(), &brokers(), "my-app")
+        .await
+        .expect("tls cluster");
+    let _consumer = TlsConsumer::new(
+        tls.clone(),
+        &brokers(),
+        "my-app",
+        IsolationLevel::ReadCommitted,
+    )
+    .await
+    .expect("tls consumer");
+    let _producer = TlsProducer::idempotent(tls.clone(), &brokers(), "my-app")
+        .await
+        .expect("tls producer");
+    let _admin = TlsAdmin::connect(tls, &brokers(), "my-app")
+        .await
+        .expect("tls admin");
+}
