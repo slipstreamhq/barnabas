@@ -93,6 +93,11 @@ pub struct LeanBatch {
     /// format, which is why it is stored here and not per record.
     pub control: bool,
     pub records: Vec<LeanRecord>,
+    /// Minimum and maximum decoded record offsets in this batch, tracked at
+    /// decode time so [`filter_batches`] can verify offset bounds in O(1)
+    /// without scanning every record.
+    min_offset: i64,
+    max_offset: i64,
 }
 
 impl LeanBatch {
@@ -100,6 +105,12 @@ impl LeanBatch {
     #[must_use]
     pub fn key(&self, record: &LeanRecord) -> Option<Bytes> {
         self.slice(record.key)
+    }
+
+    /// This record's key as a borrowed byte slice (no atomic refcount traffic).
+    #[must_use]
+    pub fn key_bytes(&self, record: &LeanRecord) -> Option<&[u8]> {
+        self.slice_bytes(record.key)
     }
 
     /// This record's value, as a slice of the batch buffer.
@@ -115,6 +126,12 @@ impl LeanBatch {
         self.slice(record.value)
     }
 
+    /// This record's value as a borrowed byte slice (no atomic refcount traffic).
+    #[must_use]
+    pub fn value_bytes(&self, record: &LeanRecord) -> Option<&[u8]> {
+        self.slice_bytes(record.value)
+    }
+
     /// `u32::MAX` marks absent, which is how the format distinguishes a null
     /// key from an empty one.
     fn slice(&self, (at, len): (u32, u32)) -> Option<Bytes> {
@@ -123,6 +140,15 @@ impl LeanBatch {
         }
         let at = at as usize;
         Some(self.buffer.slice(at..at + len as usize))
+    }
+
+    #[inline]
+    fn slice_bytes(&self, (at, len): (u32, u32)) -> Option<&[u8]> {
+        if at == u32::MAX {
+            return None;
+        }
+        let at = at as usize;
+        Some(&self.buffer[at..at + len as usize])
     }
 
     /// This record's headers, parsed on demand.
@@ -187,7 +213,7 @@ impl LeanBatch {
     /// Reads the marker's key, which is where the type lives.
     #[must_use]
     pub fn control_type(&self, record: &LeanRecord) -> Option<i16> {
-        let key = self.slice(record.key)?;
+        let key = self.slice_bytes(record.key)?;
         if key.len() < 4 {
             return None;
         }
@@ -202,8 +228,14 @@ impl LeanBatch {
 /// index out of bounds or spin.
 #[inline]
 fn varint(buf: &[u8], pos: &mut usize) -> Option<i64> {
-    let mut raw: u64 = 0;
-    let mut shift = 0;
+    let b0 = *buf.get(*pos)?;
+    if b0 < 0x80 {
+        *pos += 1;
+        return Some(((b0 >> 1) as i64) ^ -((b0 & 1) as i64));
+    }
+    let mut raw: u64 = u64::from(b0 & 0x7f);
+    let mut shift = 7;
+    *pos += 1;
     loop {
         if shift > 63 {
             return None;
@@ -337,6 +369,8 @@ pub fn decode_lean_with_limit(
         // conservatively cap initial reservation by `body.len() / 6` so a hostile
         // `RECORD_COUNT = i32::MAX` cannot trigger an OOM allocation).
         let mut records = Vec::with_capacity(count.min(body.len() / 6));
+        let mut min_offset = i64::MAX;
+        let mut max_offset = i64::MIN;
         let mut pos = 0usize;
         for _ in 0..count {
             let Some(len) = varint(&body, &mut pos) else {
@@ -367,6 +401,12 @@ pub fn decode_lean_with_limit(
             let timestamp = base_timestamp
                 .checked_add(timestamp_delta)
                 .ok_or_else(|| Error::Codec("record timestamp overflow".to_owned()))?;
+            if offset < min_offset {
+                min_offset = offset;
+            }
+            if offset > max_offset {
+                max_offset = offset;
+            }
 
             let key_len =
                 varint(rec, &mut rpos).ok_or_else(|| Error::Codec("key length".to_owned()))?;
@@ -429,6 +469,8 @@ pub fn decode_lean_with_limit(
             transactional: attributes & 0x10 != 0,
             control: attributes & 0x20 != 0,
             records,
+            min_offset,
+            max_offset,
         });
         at = end;
     }
@@ -1245,6 +1287,31 @@ pub fn filter_batches(
 ) -> (Vec<LeanBatch>, i64) {
     let read_committed = isolation == crate::IsolationLevel::ReadCommitted;
 
+    // Zero-allocation fast path for the common case: no aborted transactions,
+    // no control/empty batches, and every record lies within
+    // `[fetch_offset, last_stable_offset)`.
+    if aborted.is_empty() {
+        let mut next_offset = fetch_offset;
+        let mut all_pass = true;
+        for batch in &batches {
+            if batch.control || batch.records.is_empty() {
+                all_pass = false;
+                break;
+            }
+            if batch.min_offset < fetch_offset
+                || (read_committed && batch.max_offset >= last_stable_offset)
+            {
+                all_pass = false;
+                break;
+            }
+            let last = batch.records[batch.records.len() - 1].offset;
+            next_offset = next_offset.max(last.saturating_add(1));
+        }
+        if all_pass {
+            return (batches, next_offset);
+        }
+    }
+
     let mut sorted: Vec<crate::consumer::AbortedTransaction> = aborted.to_vec();
     sorted.sort_by_key(|a| a.first_offset);
     let mut pending = sorted.into_iter().peekable();
@@ -1330,11 +1397,12 @@ pub fn filter_batches(
         }
 
         // A batch can begin before the requested offset, since the broker sends
-        // whole batches.
-        if first < fetch_offset {
+        // whole batches. Only scan records when the batch's offset range can
+        // actually cross the boundary.
+        if batch.min_offset < fetch_offset {
             batch.records.retain(|r| r.offset >= fetch_offset);
         }
-        if read_committed {
+        if read_committed && batch.max_offset >= last_stable_offset {
             batch.records.retain(|r| r.offset < last_stable_offset);
         }
         if !batch.records.is_empty() {
@@ -2078,5 +2146,108 @@ mod tests {
             lean[0].value(&lean[0].records[0]).as_deref(),
             Some(&b"v"[..])
         );
+    }
+
+    #[test]
+    fn key_bytes_and_value_bytes_match_bytes_slices() {
+        let wire = encode_lean(
+            &[
+                RecordInput {
+                    key: Some(b"hello"),
+                    value: Some(b"world"),
+                    timestamp: 10,
+                    headers: &[],
+                },
+                RecordInput {
+                    key: None,
+                    value: Some(b""),
+                    timestamp: 11,
+                    headers: &[],
+                },
+                RecordInput {
+                    key: Some(b""),
+                    value: None,
+                    timestamp: 12,
+                    headers: &[],
+                },
+            ],
+            BatchMeta {
+                producer_id: 1,
+                producer_epoch: 0,
+                base_sequence: 0,
+                transactional: false,
+                compression: Compression::None,
+            },
+        )
+        .unwrap();
+        let batches = decode_lean(&wire).unwrap().unwrap();
+        let b = &batches[0];
+        assert_eq!(b.key_bytes(&b.records[0]), Some(&b"hello"[..]));
+        assert_eq!(b.value_bytes(&b.records[0]), Some(&b"world"[..]));
+        assert_eq!(b.key_bytes(&b.records[1]), None);
+        assert_eq!(b.value_bytes(&b.records[1]), Some(&b""[..]));
+        assert_eq!(b.key_bytes(&b.records[2]), Some(&b""[..]));
+        assert_eq!(b.value_bytes(&b.records[2]), None);
+    }
+
+    #[test]
+    fn varint_fast_path_and_multibyte_boundaries_round_trip() {
+        let cases: &[i64] = &[
+            0,
+            1,
+            -1,
+            63,
+            -64,
+            64,
+            -65,
+            127,
+            -128,
+            16_383,
+            -16_384,
+            i32::MAX as i64,
+            i32::MIN as i64,
+            i64::MAX,
+            i64::MIN,
+        ];
+        for &v in cases {
+            let mut buf = Vec::new();
+            encode_varint_i64(v, &mut buf);
+            let mut pos = 0;
+            assert_eq!(varint(&buf, &mut pos), Some(v), "value {v}");
+            assert_eq!(pos, buf.len());
+        }
+    }
+
+    #[test]
+    fn filter_batches_fast_path_preserves_lso_and_offsets() {
+        let encoded = encode(
+            &[
+                record(10, Some(b"k"), Some(b"a")),
+                record(11, None, Some(b"b")),
+            ],
+            Compression::None,
+        );
+        let batches = decode_lean(&encoded).unwrap().unwrap();
+        let (kept, next) =
+            filter_batches(batches, &[], 12, crate::IsolationLevel::ReadCommitted, 10);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].records.len(), 2);
+        assert_eq!(next, 12);
+
+        // When read_committed LSO is at 11, must NOT take fast path and must trim.
+        let batches = decode_lean(&encoded).unwrap().unwrap();
+        let (kept, next) =
+            filter_batches(batches, &[], 11, crate::IsolationLevel::ReadCommitted, 10);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].records.len(), 1);
+        assert_eq!(next, 11);
+
+        // ReadUncommitted ignores LSO and keeps both via fast path.
+        let batches = decode_lean(&encoded).unwrap().unwrap();
+        let (kept, next) =
+            filter_batches(batches, &[], 11, crate::IsolationLevel::ReadUncommitted, 10);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].records.len(), 2);
+        assert_eq!(next, 12);
     }
 }

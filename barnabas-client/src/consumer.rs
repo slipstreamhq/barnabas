@@ -192,7 +192,7 @@ pub enum RecordRef<'a> {
     Full(&'a Record),
 }
 
-impl RecordRef<'_> {
+impl<'a> RecordRef<'a> {
     #[must_use]
     pub fn offset(&self) -> i64 {
         match self {
@@ -217,11 +217,31 @@ impl RecordRef<'_> {
         }
     }
 
+    /// Borrowed key bytes without incrementing the batch buffer's atomic
+    /// refcount.
+    #[must_use]
+    pub fn key_bytes(&self) -> Option<&'a [u8]> {
+        match self {
+            Self::Lean { batch, record } => batch.key_bytes(record),
+            Self::Full(record) => record.key.as_deref(),
+        }
+    }
+
     #[must_use]
     pub fn value(&self) -> Option<Bytes> {
         match self {
             Self::Lean { batch, record } => batch.value(record),
             Self::Full(record) => record.value.clone(),
+        }
+    }
+
+    /// Borrowed value bytes without incrementing the batch buffer's atomic
+    /// refcount.
+    #[must_use]
+    pub fn value_bytes(&self) -> Option<&'a [u8]> {
+        match self {
+            Self::Lean { batch, record } => batch.value_bytes(record),
+            Self::Full(record) => record.value.as_deref(),
         }
     }
 
@@ -2030,5 +2050,24 @@ mod tests {
         wire.extend_from_slice(&(-1i32).to_be_bytes());
         wire.extend_from_slice(&[0u8; 32]);
         assert!(decode_records(wire.freeze()).is_err());
+    }
+
+    #[test]
+    fn record_ref_borrowed_key_and_value_bytes_match_owned() {
+        let raw = batch(0, 2);
+        let lean = barnabas_core::records::decode_lean(&raw).unwrap().unwrap();
+        let full = decode_records(raw).unwrap();
+        let cr = ConsumerRecords {
+            topic: "t".to_owned(),
+            partition: 0,
+            batches: lean,
+            fallback: full,
+        };
+        let items: Vec<_> = cr.iter().collect();
+        assert_eq!(items.len(), 4);
+        for r in items {
+            assert_eq!(r.key_bytes(), r.key().as_deref());
+            assert_eq!(r.value_bytes(), r.value().as_deref());
+        }
     }
 }
