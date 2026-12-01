@@ -54,6 +54,16 @@ pub enum TxnState {
     Fatal,
 }
 
+/// Advance a Kafka idempotent sequence number modulo `2^31` (`[0, i32::MAX]`).
+///
+/// Matches Kafka's `DefaultRecordBatch.incrementSequence`: sequence numbers wrap
+/// from `i32::MAX` to `0` and never become negative (`NO_SEQUENCE = -1`).
+#[must_use]
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
+pub const fn next_seq(base: i32, delta: i32) -> i32 {
+    ((base as u32).wrapping_add(delta as u32) & 0x7fff_ffff) as i32
+}
+
 /// A sequence range reserved for one batch.
 ///
 /// Held by the caller across a retry: re-sending the *same* range is what keeps
@@ -66,10 +76,10 @@ pub struct SequenceRange {
 }
 
 impl SequenceRange {
-    /// One past the last sequence in this range.
+    /// One past the last sequence in this range, wrapping modulo `2^31`.
     #[must_use]
     pub fn end(self) -> i32 {
-        self.base + self.count
+        next_seq(self.base, self.count)
     }
 }
 
@@ -89,6 +99,12 @@ pub enum ProducerError {
     #[error("{topic}-{partition} was not added to the transaction")]
     NotEnrolled { topic: String, partition: i32 },
 
+    #[error("batch record count must be positive, got {0}")]
+    InvalidCount(i32),
+
+    #[error("a transaction end ({committed}) is already in progress; retry the same end operation")]
+    TransactionEnding { committed: bool },
+
     #[error("the producer is fenced or out of sequence and must be re-initialised")]
     Fatal,
 }
@@ -100,6 +116,9 @@ type PartitionKey = (String, i32);
 pub struct ProducerState {
     identity: Option<ProducerIdentity>,
     txn: TxnState,
+    /// When `txn == TxnState::Ending`, which end operation (`commit` vs `abort`)
+    /// was started so an ambiguous failure can be retried idempotently.
+    ending_committed: Option<bool>,
     /// Next unused sequence per partition. **Not** cleared per transaction —
     /// see rule 1.
     sequences: HashMap<PartitionKey, i32>,
@@ -133,6 +152,11 @@ impl ProducerState {
     }
 
     #[must_use]
+    pub fn is_transactional(&self) -> bool {
+        self.transactional
+    }
+
+    #[must_use]
     pub fn state(&self) -> TxnState {
         self.txn
     }
@@ -146,16 +170,33 @@ impl ProducerState {
     ///
     /// **The one place sequences reset.** A new epoch fences everything written
     /// under the old one, so the broker expects sequences to start again — and
-    /// only then.
+    /// only then. Re-initialising to the *same* `(id, epoch)` while `Fatal`
+    /// stays `Fatal` because the old epoch is already fenced.
     pub fn on_init_producer_id(&mut self, identity: ProducerIdentity) {
         let epoch_changed = self.identity.map(|i| i.epoch) != Some(identity.epoch)
             || self.identity.map(|i| i.id) != Some(identity.id);
+        if self.txn == TxnState::Fatal && !epoch_changed {
+            return;
+        }
         self.identity = Some(identity);
         if epoch_changed {
             self.sequences.clear();
         }
         self.enrolled.clear();
+        self.ending_committed = None;
         self.txn = TxnState::Ready;
+    }
+
+    /// Check whether a record may be staged or produced right now.
+    ///
+    /// # Errors
+    /// If uninitialised, fatal, or (when transactional) no transaction is open.
+    pub fn check_can_produce(&self) -> Result<(), ProducerError> {
+        self.check_usable()?;
+        if self.transactional && self.txn != TxnState::InTransaction {
+            return Err(ProducerError::NoTransaction);
+        }
+        Ok(())
     }
 
     /// Open a transaction.
@@ -170,6 +211,7 @@ impl ProducerState {
         match self.txn {
             TxnState::Ready => {
                 self.enrolled.clear();
+                self.ending_committed = None;
                 self.txn = TxnState::InTransaction;
                 Ok(())
             }
@@ -204,8 +246,8 @@ impl ProducerState {
     /// because the broker may well have persisted it.
     ///
     /// # Errors
-    /// If not usable, no transaction is open (when transactional), or the
-    /// partition was not enrolled.
+    /// If not usable, `count <= 0`, no transaction is open (when transactional),
+    /// or the partition was not enrolled.
     pub fn allocate(
         &mut self,
         topic: &str,
@@ -213,6 +255,9 @@ impl ProducerState {
         count: i32,
     ) -> Result<SequenceRange, ProducerError> {
         self.check_usable()?;
+        if count <= 0 {
+            return Err(ProducerError::InvalidCount(count));
+        }
         if self.transactional {
             if self.txn != TxnState::InTransaction {
                 return Err(ProducerError::NoTransaction);
@@ -229,8 +274,17 @@ impl ProducerState {
             .entry((topic.to_owned(), partition))
             .or_insert(0);
         let base = *next;
-        *next += count;
+        *next = next_seq(base, count);
         Ok(SequenceRange { base, count })
+    }
+
+    /// Rewind a partition's next sequence number back to `base`.
+    ///
+    /// Valid **only** when discarding batches that were never transmitted on the
+    /// wire (e.g. `enqueue` followed by `abort_transaction` without ever sending).
+    pub fn rewind_unsent(&mut self, topic: &str, partition: i32, base: i32) {
+        self.sequences
+            .insert((topic.to_owned(), partition), base & 0x7fff_ffff);
     }
 
     /// The next sequence this partition would allocate. For assertions and
@@ -253,7 +307,35 @@ impl ProducerState {
             return Err(ProducerError::NoTransaction);
         }
         self.txn = TxnState::Ending;
+        self.ending_committed = None;
         Ok(())
+    }
+
+    /// Begin or idempotently retry committing (`committed = true`) or aborting
+    /// (`committed = false`).
+    ///
+    /// If a previous `EndTxn` timed out or was cancelled, the state remains
+    /// [`TxnState::Ending`] and retrying the *same* decision is permitted
+    /// (Kafka's coordinator handles duplicate `EndTxn` idempotently), while a
+    /// conflicting decision is rejected.
+    ///
+    /// # Errors
+    /// If uninitialised, fatal, no transaction is open, or a conflicting end is
+    /// already in progress.
+    pub fn begin_end_transaction(&mut self, committed: bool) -> Result<(), ProducerError> {
+        self.check_usable()?;
+        match self.txn {
+            TxnState::InTransaction => {
+                self.txn = TxnState::Ending;
+                self.ending_committed = Some(committed);
+                Ok(())
+            }
+            TxnState::Ending if self.ending_committed == Some(committed) => Ok(()),
+            TxnState::Ending => Err(ProducerError::TransactionEnding {
+                committed: self.ending_committed.unwrap_or(!committed),
+            }),
+            _ => Err(ProducerError::NoTransaction),
+        }
     }
 
     /// Record that `EndTxn` succeeded.
@@ -263,6 +345,7 @@ impl ProducerState {
     pub fn on_end_transaction(&mut self) {
         if self.txn == TxnState::Ending {
             self.enrolled.clear();
+            self.ending_committed = None;
             self.txn = TxnState::Ready;
         }
     }
@@ -273,6 +356,7 @@ impl ProducerState {
     /// errors — everything [`crate::Disposition::Fatal`] covers on a producer
     /// path.
     pub fn fence(&mut self) {
+        self.ending_committed = None;
         self.txn = TxnState::Fatal;
     }
 
@@ -545,5 +629,50 @@ mod tests {
         for (partition, want) in expected {
             assert_eq!(p.next_sequence("t", partition), want);
         }
+    }
+
+    /// Regression test (#1): sequence numbers wrap mod 2^31 (`i32::MAX -> 0`),
+    /// never panicking or going negative, and non-positive counts are rejected.
+    #[test]
+    fn sequences_wrap_modulo_2_31_and_reject_non_positive_count() {
+        let mut p = enrolled_in_transaction();
+        assert!(p.allocate("t", 0, 0).is_err(), "zero count must fail");
+        assert!(p.allocate("t", 0, -5).is_err(), "negative count must fail");
+        assert_eq!(p.next_sequence("t", 0), 0);
+
+        p.sequences.insert(("t".to_owned(), 0), i32::MAX - 1);
+        let range = p.allocate("t", 0, 3).expect("wraparound allocate");
+        assert_eq!(range, SequenceRange { base: i32::MAX - 1, count: 3 });
+        assert_eq!(range.end(), 1);
+        assert_eq!(p.next_sequence("t", 0), 1);
+    }
+
+    /// Regression test (#30): re-initialising with the SAME `(id, epoch)` must
+    /// NOT clear `TxnState::Fatal`.
+    #[test]
+    fn re_initialising_same_identity_does_not_clear_fatal() {
+        let mut p = enrolled_in_transaction();
+        p.fence();
+        p.on_init_producer_id(ProducerIdentity { id: 7, epoch: 0 });
+        assert_eq!(p.state(), TxnState::Fatal);
+    }
+
+    /// Regression test (#18): an interrupted `EndTxn` leaves `TxnState::Ending`
+    /// retryable for the same commit/abort decision, while rejecting a
+    /// conflicting decision.
+    #[test]
+    fn interrupted_end_transaction_can_retry_same_decision_only() {
+        let mut p = enrolled_in_transaction();
+        p.begin_end_transaction(true).expect("start commit");
+        assert_eq!(p.state(), TxnState::Ending);
+        // Same decision retries cleanly
+        p.begin_end_transaction(true).expect("retry commit");
+        // Conflicting decision is rejected
+        assert_eq!(
+            p.begin_end_transaction(false),
+            Err(ProducerError::TransactionEnding { committed: true })
+        );
+        p.on_end_transaction();
+        assert_eq!(p.state(), TxnState::Ready);
     }
 }
