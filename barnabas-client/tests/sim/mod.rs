@@ -68,6 +68,10 @@ pub struct Journal {
     pub enroll_widths: Vec<usize>,
     /// `(session_id, session_epoch)` sent on each `FetchRequest`, in order.
     pub fetch_sessions: Vec<(i32, i32)>,
+    /// `(min_bytes, max_bytes, first_partition_max_bytes)` sent on each `FetchRequest`.
+    pub fetch_budgets: Vec<(i32, i32, Option<i32>)>,
+    /// Number of times `Sim::sleep` was awaited.
+    pub sleeps: usize,
 }
 
 impl Journal {
@@ -308,7 +312,9 @@ impl Transport for Sim {
 
     /// **No clock.** Retry backoff is free, so an adversarial test that forces
     /// forty retries runs in microseconds and deterministically.
-    async fn sleep(_dur: Duration) {}
+    async fn sleep(_dur: Duration) {
+        WORLD.with(|w| w.borrow_mut().journal.sleeps += 1);
+    }
 }
 
 /// A simulated TLS-wrapped transport (`is_encrypted() == true`).
@@ -668,6 +674,15 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
                 .journal
                 .fetch_sessions
                 .push((req.session_id, req.session_epoch));
+            let first_part_max = req
+                .topics
+                .first()
+                .and_then(|t| t.partitions.first())
+                .map(|p| p.partition_max_bytes);
+            world
+                .journal
+                .fetch_budgets
+                .push((req.min_bytes, req.max_bytes, first_part_max));
             let scripted = world.fetch_queue.pop_front().unwrap_or_default();
             let mut part_resps = Vec::new();
             for (p_idx, err, records) in scripted {

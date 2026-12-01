@@ -69,9 +69,15 @@ fn all_tls_public_types_are_send() {
 
 #[test]
 fn all_plain_async_methods_are_send() {
-    fn check_transport(t: &Tokio, s: &mut tokio::net::TcpStream, buf: &mut [u8]) {
+    fn check_transport(
+        t: &Tokio,
+        s: &mut tokio::net::TcpStream,
+        buf: &mut [u8],
+        rx: &mut bytes::BytesMut,
+    ) {
         assert_future_send(t.connect("127.0.0.1:9092"));
         assert_future_send(Tokio::read(s, buf));
+        assert_future_send(Tokio::read_into(s, rx, 4096));
         assert_future_send(Tokio::write_all(s, b"hi"));
         assert_future_send(Tokio::sleep(Duration::from_millis(1)));
     }
@@ -92,13 +98,26 @@ fn all_plain_async_methods_are_send() {
         assert_future_send(cluster.partition_count("t"));
     }
 
-    fn check_consumer(consumer: &mut Consumer, addrs: &[String]) {
+    fn check_consumer(
+        consumer: &mut Consumer,
+        addrs: &[String],
+        rec: &barnabas_tokio::RecordRef<'_>,
+    ) {
         let builder = Consumer::builder(Tokio)
             .bootstrap(["127.0.0.1:9092"])
             .client_id("id")
-            .assign("t", 0, StartOffset::Earliest);
+            .assign("t", 0, StartOffset::Earliest)
+            .max_partition_bytes(1024 * 1024)
+            .max_response_bytes(4 * 1024 * 1024)
+            .min_bytes(1);
         assert_val_send(&builder);
         assert_future_send(builder.build());
+
+        consumer.set_max_partition_bytes(1024 * 1024);
+        consumer.set_max_response_bytes(4 * 1024 * 1024);
+        consumer.set_min_bytes(1);
+        let _: Option<&[u8]> = rec.key_bytes();
+        let _: Option<&[u8]> = rec.value_bytes();
 
         assert_future_send(Consumer::new(
             Tokio,
@@ -216,9 +235,11 @@ fn all_tls_async_methods_are_send() {
         t: &TokioTls,
         s: &mut <TokioTls as barnabas_client::Transport>::Stream,
         buf: &mut [u8],
+        rx: &mut bytes::BytesMut,
     ) {
         assert_future_send(t.connect("127.0.0.1:9092"));
         assert_future_send(TokioTls::read(s, buf));
+        assert_future_send(TokioTls::read_into(s, rx, 4096));
         assert_future_send(TokioTls::write_all(s, b"hi"));
         assert_future_send(TokioTls::sleep(Duration::from_millis(1)));
     }
@@ -239,13 +260,26 @@ fn all_tls_async_methods_are_send() {
         assert_future_send(cluster.partition_count("t"));
     }
 
-    fn check_consumer(consumer: &mut TlsConsumer, addrs: &[String]) {
+    fn check_consumer(
+        consumer: &mut TlsConsumer,
+        addrs: &[String],
+        rec: &barnabas_tokio::RecordRef<'_>,
+    ) {
         let builder = TlsConsumer::builder(TokioTls::new())
             .bootstrap(["127.0.0.1:9092"])
             .client_id("id")
-            .assign("t", 0, StartOffset::Earliest);
+            .assign("t", 0, StartOffset::Earliest)
+            .max_partition_bytes(1024 * 1024)
+            .max_response_bytes(4 * 1024 * 1024)
+            .min_bytes(1);
         assert_val_send(&builder);
         assert_future_send(builder.build());
+
+        consumer.set_max_partition_bytes(1024 * 1024);
+        consumer.set_max_response_bytes(4 * 1024 * 1024);
+        consumer.set_min_bytes(1);
+        let _: Option<&[u8]> = rec.key_bytes();
+        let _: Option<&[u8]> = rec.value_bytes();
 
         assert_future_send(TlsConsumer::new(
             TokioTls::new(),

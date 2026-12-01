@@ -76,6 +76,26 @@ impl barnabas_client::Transport for Tokio {
         stream.read(buf).await
     }
 
+    async fn read_into(
+        stream: &mut Self::Stream,
+        buf: &mut bytes::BytesMut,
+        max_bytes: usize,
+    ) -> io::Result<usize> {
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        if buf.len().checked_add(max_bytes).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read_into length overflow",
+            ));
+        }
+        buf.reserve(max_bytes);
+        stream
+            .read_buf(&mut bytes::BufMut::limit(buf, max_bytes))
+            .await
+    }
+
     async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
         // Plain `tokio::net::TcpStream` has no userspace write buffer, so
         // `flush()` is a no-op.
@@ -228,5 +248,76 @@ mod tests {
             matches!(err, Error::Sasl(_)),
             "expected Error::Sasl before connecting, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_into_respects_max_bytes_handles_partial_eof_and_cancellation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            s.set_nodelay(true).expect("nodelay");
+            s.write_all(b"abcdefghij").await.expect("write 1");
+            rx.await.expect("signal");
+            s.write_all(b"XYZ").await.expect("write 2");
+            s.shutdown().await.expect("shutdown");
+        });
+
+        let mut client = Tokio.connect(&addr.to_string()).await.expect("connect");
+        let mut buf = bytes::BytesMut::from(&b"PRE:"[..]);
+        // Reserve far more than `max_bytes` to ensure `BufMut::limit` enforces
+        // the upper bound even when spare capacity exceeds `max_bytes`.
+        buf.reserve(1024);
+
+        assert_eq!(
+            Tokio::read_into(&mut client, &mut buf, 0)
+                .await
+                .expect("zero read"),
+            0
+        );
+        assert_eq!(&buf[..], b"PRE:");
+
+        while buf.len() < 4 + 10 {
+            let n = Tokio::read_into(&mut client, &mut buf, 4)
+                .await
+                .expect("capped read");
+            assert!((1..=4).contains(&n), "read {n} exceeded max_bytes=4");
+        }
+        assert_eq!(&buf[..], b"PRE:abcdefghij");
+
+        // Mid-read cancellation must leave `buf.len()` unchanged.
+        let len_before = buf.len();
+        let waker = Waker::from(Arc::new(CountingWaker(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut fut = Box::pin(Tokio::read_into(&mut client, &mut buf, 64));
+            assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+        }
+        assert_eq!(buf.len(), len_before);
+        assert_eq!(&buf[..], b"PRE:abcdefghij");
+
+        // After cancellation, subsequent reads still receive the next payload
+        // followed by a clean EOF (`Ok(0)`).
+        tx.send(()).expect("send signal");
+        while buf.len() < len_before + 3 {
+            let n = Tokio::read_into(&mut client, &mut buf, 64)
+                .await
+                .expect("post-cancel read");
+            assert!(n > 0, "unexpected early EOF");
+        }
+        assert_eq!(&buf[..], b"PRE:abcdefghijXYZ");
+        assert_eq!(
+            Tokio::read_into(&mut client, &mut buf, 64)
+                .await
+                .expect("eof read"),
+            0
+        );
+        assert_eq!(&buf[..], b"PRE:abcdefghijXYZ");
+
+        server.await.expect("server task");
     }
 }

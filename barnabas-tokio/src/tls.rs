@@ -149,6 +149,26 @@ impl barnabas_client::Transport for TokioTls {
         stream.read(buf).await
     }
 
+    async fn read_into(
+        stream: &mut Self::Stream,
+        buf: &mut bytes::BytesMut,
+        max_bytes: usize,
+    ) -> io::Result<usize> {
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        if buf.len().checked_add(max_bytes).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read_into length overflow",
+            ));
+        }
+        buf.reserve(max_bytes);
+        stream
+            .read_buf(&mut bytes::BufMut::limit(buf, max_bytes))
+            .await
+    }
+
     async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
         stream.write_all(buf).await?;
         // Required on TLS streams: rustls buffers encrypted records internally
@@ -464,6 +484,95 @@ mod tests {
         }
         assert_eq!(&reply, b"ipv6");
         drop(client);
+
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn read_into_respects_max_bytes_handles_partial_eof_and_cancellation() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let acceptor = test_acceptor();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            tcp.set_nodelay(true).expect("nodelay");
+            let mut tls = acceptor.accept(tcp).await.expect("tls accept");
+            tls.write_all(b"abcdefghij").await.expect("write 1");
+            tls.flush().await.expect("flush 1");
+            rx.await.expect("signal");
+            tls.write_all(b"XYZ").await.expect("write 2");
+            tls.flush().await.expect("flush 2");
+            tls.shutdown().await.expect("tls shutdown");
+        });
+
+        let trusted = TokioTls::with_roots(test_roots());
+        let mut client = trusted
+            .connect(&addr.to_string())
+            .await
+            .expect("tls connect");
+        let mut buf = bytes::BytesMut::from(&b"PRE:"[..]);
+        buf.reserve(1024);
+
+        assert_eq!(
+            TokioTls::read_into(&mut client, &mut buf, 0)
+                .await
+                .expect("zero read"),
+            0
+        );
+        assert_eq!(&buf[..], b"PRE:");
+
+        while buf.len() < 4 + 10 {
+            let n = TokioTls::read_into(&mut client, &mut buf, 4)
+                .await
+                .expect("capped read");
+            assert!((1..=4).contains(&n), "read {n} exceeded max_bytes=4");
+        }
+        assert_eq!(&buf[..], b"PRE:abcdefghij");
+
+        let len_before = buf.len();
+        let waker = Waker::from(Arc::new(CountingWaker(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut fut = Box::pin(TokioTls::read_into(&mut client, &mut buf, 64));
+            assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+        }
+        assert_eq!(buf.len(), len_before);
+        assert_eq!(&buf[..], b"PRE:abcdefghij");
+
+        tx.send(()).expect("send signal");
+        while buf.len() < len_before + 3 {
+            let n = TokioTls::read_into(&mut client, &mut buf, 64)
+                .await
+                .expect("post-cancel read");
+            assert!(n > 0, "unexpected early EOF");
+        }
+        assert_eq!(&buf[..], b"PRE:abcdefghijXYZ");
+        assert_eq!(
+            TokioTls::read_into(&mut client, &mut buf, 64)
+                .await
+                .expect("eof read"),
+            0
+        );
+        assert_eq!(&buf[..], b"PRE:abcdefghijXYZ");
 
         server.await.expect("server task");
     }

@@ -319,4 +319,69 @@ mod tests {
             "expected Error::Sasl before connecting, got: {err}"
         );
     }
+
+    #[glommio::test]
+    async fn read_into_respects_max_bytes_handles_partial_eof_and_cancellation() {
+        let listener = glommio::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (tx, rx) = glommio::channels::local_channel::new_bounded::<()>(1);
+
+        let server = glommio::spawn_local(async move {
+            let mut s = listener.accept().await.expect("accept");
+            s.set_nodelay(true).expect("nodelay");
+            s.write_all(b"abcdefghij").await.expect("write 1");
+            rx.recv().await.expect("signal");
+            s.write_all(b"XYZ").await.expect("write 2");
+            s.close().await.expect("close");
+        });
+
+        let mut client = Glommio.connect(&addr.to_string()).await.expect("connect");
+        let mut buf = bytes::BytesMut::from(&b"PRE:"[..]);
+        buf.reserve(1024);
+
+        assert_eq!(
+            Glommio::read_into(&mut client, &mut buf, 0)
+                .await
+                .expect("zero read"),
+            0
+        );
+        assert_eq!(&buf[..], b"PRE:");
+
+        while buf.len() < 4 + 10 {
+            let n = Glommio::read_into(&mut client, &mut buf, 4)
+                .await
+                .expect("capped read");
+            assert!((1..=4).contains(&n), "read {n} exceeded max_bytes=4");
+        }
+        assert_eq!(&buf[..], b"PRE:abcdefghij");
+
+        // Mid-read cancellation must restore `buf.len()` via `TruncateGuard`.
+        let len_before = buf.len();
+        let waker = Waker::from(Arc::new(CountingWaker(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut fut = Box::pin(Glommio::read_into(&mut client, &mut buf, 64));
+            assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+        }
+        assert_eq!(buf.len(), len_before);
+        assert_eq!(&buf[..], b"PRE:abcdefghij");
+
+        tx.send(()).await.expect("send signal");
+        while buf.len() < len_before + 3 {
+            let n = Glommio::read_into(&mut client, &mut buf, 64)
+                .await
+                .expect("post-cancel read");
+            assert!(n > 0, "unexpected early EOF");
+        }
+        assert_eq!(&buf[..], b"PRE:abcdefghijXYZ");
+        assert_eq!(
+            Glommio::read_into(&mut client, &mut buf, 64)
+                .await
+                .expect("eof read"),
+            0
+        );
+        assert_eq!(&buf[..], b"PRE:abcdefghijXYZ");
+
+        server.await;
+    }
 }
