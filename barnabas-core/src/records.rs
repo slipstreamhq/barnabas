@@ -323,7 +323,9 @@ pub fn decode_lean_with_limit(
             codec => decompress(codec, &batch[field::HEADER_LEN..], limit)?,
         };
         if body.len() >= u32::MAX as usize {
-            return Err(Error::Codec("record batch body exceeds u32 range".to_owned()));
+            return Err(Error::Codec(
+                "record batch body exceeds u32 range".to_owned(),
+            ));
         }
 
         // Minimum valid magic-2 record is 6 bytes (len + attr + ts + off + key + val + hdr = 7,
@@ -350,8 +352,8 @@ pub fn decode_lean_with_limit(
             }
             rpos += 1; // per-record attributes, unused in the format
 
-            let timestamp_delta = varint(rec, &mut rpos)
-                .ok_or_else(|| Error::Codec("timestamp delta".to_owned()))?;
+            let timestamp_delta =
+                varint(rec, &mut rpos).ok_or_else(|| Error::Codec("timestamp delta".to_owned()))?;
             let offset_delta =
                 varint(rec, &mut rpos).ok_or_else(|| Error::Codec("offset delta".to_owned()))?;
             let offset = base_offset
@@ -436,22 +438,23 @@ const SNAPPY_MAGIC: &[u8; 16] = b"\x82SNAPPY\x00\x00\x00\x00\x01\x00\x00\x00\x01
 
 fn snappy(compressed: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut dec = snap::raw::Decoder::new();
-    let decompress_into = |dec: &mut snap::raw::Decoder, block: &[u8], out: &mut Vec<u8>| -> Result<()> {
-        let block_len = snap::raw::decompress_len(block)
-            .map_err(|e| Error::Codec(format!("snappy length: {e}")))?;
-        if block_len > limit.saturating_sub(out.len()) {
-            return Err(Error::Codec(format!(
-                "snappy decompressed size exceeds {limit} byte limit"
-            )));
-        }
-        let start = out.len();
-        out.resize(start + block_len, 0);
-        let written = dec
-            .decompress(block, &mut out[start..])
-            .map_err(|e| Error::Codec(format!("snappy: {e}")))?;
-        out.truncate(start + written);
-        Ok(())
-    };
+    let decompress_into =
+        |dec: &mut snap::raw::Decoder, block: &[u8], out: &mut Vec<u8>| -> Result<()> {
+            let block_len = snap::raw::decompress_len(block)
+                .map_err(|e| Error::Codec(format!("snappy length: {e}")))?;
+            if block_len > limit.saturating_sub(out.len()) {
+                return Err(Error::Codec(format!(
+                    "snappy decompressed size exceeds {limit} byte limit"
+                )));
+            }
+            let start = out.len();
+            out.resize(start + block_len, 0);
+            let written = dec
+                .decompress(block, &mut out[start..])
+                .map_err(|e| Error::Codec(format!("snappy: {e}")))?;
+            out.truncate(start + written);
+            Ok(())
+        };
 
     if compressed.len() < SNAPPY_MAGIC.len() || &compressed[..SNAPPY_MAGIC.len()] != SNAPPY_MAGIC {
         let mut out = Vec::new();
@@ -510,8 +513,8 @@ fn decompress(codec: i16, compressed: &[u8], limit: usize) -> Result<Bytes> {
         1 => read_bounded(flate2::read::GzDecoder::new(compressed), limit, "gzip")?,
         2 => snappy(compressed, limit)?,
         3 => {
-            let dec = lz4::Decoder::new(compressed)
-                .map_err(|e| Error::Codec(format!("lz4: {e}")))?;
+            let dec =
+                lz4::Decoder::new(compressed).map_err(|e| Error::Codec(format!("lz4: {e}")))?;
             read_bounded(dec, limit, "lz4")?
         }
         4 => {
@@ -896,13 +899,8 @@ mod tests {
             Compression::None,
         );
         let batches = decode_lean(&encoded).unwrap().unwrap();
-        let (kept, next) = filter_batches(
-            batches,
-            &[],
-            11,
-            crate::IsolationLevel::ReadCommitted,
-            10,
-        );
+        let (kept, next) =
+            filter_batches(batches, &[], 11, crate::IsolationLevel::ReadCommitted, 10);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].records.len(), 1);
         assert_eq!(kept[0].records[0].offset, 10);
@@ -918,13 +916,8 @@ mod tests {
             Compression::None,
         );
         let batches = decode_lean(&encoded).unwrap().unwrap();
-        let (kept, next) = filter_batches(
-            batches,
-            &[],
-            20,
-            crate::IsolationLevel::ReadCommitted,
-            10,
-        );
+        let (kept, next) =
+            filter_batches(batches, &[], 20, crate::IsolationLevel::ReadCommitted, 10);
         assert!(kept.is_empty());
         assert_eq!(next, 10);
     }
@@ -936,13 +929,8 @@ mod tests {
         let raw = craft_magic2_batch(10, 0, 3, 1_000, 0, &[]);
         let batches = decode_lean(&raw).unwrap().unwrap();
         assert_eq!(batches.len(), 1);
-        let (kept, next) = filter_batches(
-            batches,
-            &[],
-            20,
-            crate::IsolationLevel::ReadCommitted,
-            10,
-        );
+        let (kept, next) =
+            filter_batches(batches, &[], 20, crate::IsolationLevel::ReadCommitted, 10);
         assert!(kept.is_empty());
         assert_eq!(next, 14, "compacted empty batch must advance past delta");
     }

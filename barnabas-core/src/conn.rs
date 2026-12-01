@@ -352,12 +352,9 @@ mod tests {
         let mut conn = Connection::new(StrBytes::from_static_str("test"));
         conn.request(ApiKey::ApiVersions, 3, &ApiVersionsRequest::default())
             .unwrap();
-        let mut wire = bytes::BytesMut::from(&broker_response(
-            ApiKey::ApiVersions,
-            3,
-            1,
-            &api_versions_response(1),
-        )[..]);
+        let mut wire = bytes::BytesMut::from(
+            &broker_response(ApiKey::ApiVersions, 3, 1, &api_versions_response(1))[..],
+        );
         // Append 1 trailing garbage byte and update the 4-byte length prefix.
         wire.extend_from_slice(&[0x42]);
         let new_len = (wire.len() - 4) as i32;

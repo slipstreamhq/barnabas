@@ -302,8 +302,7 @@ impl ScramExchange {
         if let Some(err) = field(text, 'e') {
             return Err(SaslError::Malformed(err.to_owned()));
         }
-        let verifier_b64 =
-            field(text, 'v').ok_or_else(|| SaslError::Malformed(text.to_owned()))?;
+        let verifier_b64 = field(text, 'v').ok_or_else(|| SaslError::Malformed(text.to_owned()))?;
         let verifier = base64_decode(verifier_b64)
             .ok_or_else(|| SaslError::Malformed("invalid base64 server verifier".to_owned()))?;
         if bool::from(verifier.as_slice().ct_eq(self.server_signature.as_slice())) {

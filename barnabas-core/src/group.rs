@@ -383,7 +383,10 @@ impl Assignor for CooperativeStickyAssignor {
         let mut claimants: BTreeMap<&TopicPartition, Vec<&str>> = BTreeMap::new();
         for member in members {
             for tp in &member.owned {
-                claimants.entry(tp).or_default().push(member.member_id.as_str());
+                claimants
+                    .entry(tp)
+                    .or_default()
+                    .push(member.member_id.as_str());
             }
         }
 
@@ -767,8 +770,7 @@ mod tests {
             owned: vec![TopicPartition::new("t", 0)],
             generation: 5,
         };
-        let assignment =
-            CooperativeStickyAssignor.assign(&[stale_a, live_b], &topics(&[("t", 1)]));
+        let assignment = CooperativeStickyAssignor.assign(&[stale_a, live_b], &topics(&[("t", 1)]));
         assert!(
             assignment["stale_a"].is_empty() && assignment["live_b"].is_empty(),
             "conflicting partition must be withheld from both claimants: {assignment:?}"

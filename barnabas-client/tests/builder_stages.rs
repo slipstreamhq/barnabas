@@ -56,8 +56,7 @@ fn send_parameterized_consumer_and_futures_are_send() {
         dyn barnabas_client::RebalanceListener + Send,
         dyn barnabas_core::group::Assignor + Send,
     >;
-    type SendProtocol =
-        barnabas_client::ClassicProtocol<dyn barnabas_core::group::Assignor + Send>;
+    type SendProtocol = barnabas_client::ClassicProtocol<dyn barnabas_core::group::Assignor + Send>;
 
     fn assert_send<T: Send>(_: &T) {}
     fn assert_future_send<F: std::future::Future + Send>(_: F) {}

@@ -169,8 +169,7 @@ impl<T: Transport> Broker<T> {
 
         match credentials.mechanism {
             SaslMechanism::Plain => {
-                let msg =
-                    try_plain_message(credentials).map_err(|e| Error::Sasl(e.to_string()))?;
+                let msg = try_plain_message(credentials).map_err(|e| Error::Sasl(e.to_string()))?;
                 self.sasl_exchange(msg, addr, timeout).await?;
             }
             SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512 => {
@@ -1255,7 +1254,10 @@ pub(crate) fn parse_find_coordinator_response(
                 barnabas_core::metadata::format_host_port(c.host.as_str(), c.port),
             );
         }
-        return (barnabas_core::ErrorCode::COORDINATOR_NOT_AVAILABLE.0, String::new());
+        return (
+            barnabas_core::ErrorCode::COORDINATOR_NOT_AVAILABLE.0,
+            String::new(),
+        );
     }
     (
         resp.error_code,
@@ -1292,7 +1294,9 @@ mod tests {
             let nonce = Broker::<DummyTransport>::scram_nonce().expect("os csprng");
             assert_eq!(nonce.len(), 32);
             assert!(
-                nonce.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'),
+                nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'),
                 "unexpected char in base64 nonce: {nonce}"
             );
             assert!(seen.insert(nonce), "CSPRNG nonce collided");

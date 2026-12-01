@@ -300,11 +300,8 @@ struct Outstanding {
     generation: u64,
 }
 
-impl<
-        T: Transport,
-        L: ?Sized + RebalanceListener,
-        A: ?Sized + barnabas_core::group::Assignor,
-    > Consumer<T, L, A>
+impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::group::Assignor>
+    Consumer<T, L, A>
 {
     /// A staged builder, which is the guided way in — see
     /// [`builder`](crate::builder).
@@ -415,7 +412,8 @@ impl<
         } else {
             offset
         };
-        self.positions.insert((topic.to_owned(), partition), resolved);
+        self.positions
+            .insert((topic.to_owned(), partition), resolved);
         // A new assignment changes the set the broker remembers.
         for session in self.sessions.values_mut() {
             session.reset();
@@ -789,7 +787,11 @@ impl<
 
                     let added: Vec<barnabas_core::group::TopicPartition> = partitions
                         .iter()
-                        .filter(|tp| !self.positions.contains_key(&(tp.topic.clone(), tp.partition)))
+                        .filter(|tp| {
+                            !self
+                                .positions
+                                .contains_key(&(tp.topic.clone(), tp.partition))
+                        })
                         .cloned()
                         .collect();
 
@@ -798,12 +800,8 @@ impl<
                             let Some(group) = self.group.as_mut() else {
                                 return Ok(changed);
                             };
-                            crate::group::GroupProtocol::committed(
-                                group,
-                                &mut self.cluster,
-                                &added,
-                            )
-                            .await?
+                            crate::group::GroupProtocol::committed(group, &mut self.cluster, &added)
+                                .await?
                         };
                         let mut resolved = Vec::with_capacity(added.len());
                         for tp in &added {
@@ -1540,11 +1538,8 @@ fn decode_records(mut bytes: Bytes) -> Result<Vec<Record>> {
     Ok(all)
 }
 
-impl<
-        T: Transport,
-        L: ?Sized + RebalanceListener,
-        A: ?Sized + barnabas_core::group::Assignor,
-    > Consumer<T, L, A>
+impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::group::Assignor>
+    Consumer<T, L, A>
 {
     /// Fetch every assigned partition, **one request per broker**.
     ///

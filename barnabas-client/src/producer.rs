@@ -28,9 +28,9 @@ use kafka_protocol::messages::{
     produce_request::{PartitionProduceData, TopicProduceData},
     txn_offset_commit_request::{TxnOffsetCommitRequestPartition, TxnOffsetCommitRequestTopic},
     AddOffsetsToTxnResponse, AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, ApiKey,
-    EndTxnRequest, EndTxnResponse, FindCoordinatorResponse, GroupId,
-    InitProducerIdRequest, InitProducerIdResponse, ProduceRequest, ProduceResponse, ProducerId,
-    TopicName, TransactionalId, TxnOffsetCommitRequest, TxnOffsetCommitResponse,
+    EndTxnRequest, EndTxnResponse, FindCoordinatorResponse, GroupId, InitProducerIdRequest,
+    InitProducerIdResponse, ProduceRequest, ProduceResponse, ProducerId, TopicName,
+    TransactionalId, TxnOffsetCommitRequest, TxnOffsetCommitResponse,
 };
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{
@@ -191,8 +191,14 @@ impl<T: Transport> Producer<T> {
         client_id: &str,
         transactional_id: &str,
     ) -> Result<Self> {
-        Self::transactional_with_credentials(transport, bootstrap, client_id, transactional_id, None)
-            .await
+        Self::transactional_with_credentials(
+            transport,
+            bootstrap,
+            client_id,
+            transactional_id,
+            None,
+        )
+        .await
     }
 
     /// As [`Self::transactional`], authenticating bootstrap and subsequent
@@ -209,8 +215,13 @@ impl<T: Transport> Producer<T> {
         credentials: Option<crate::Credentials>,
     ) -> Result<Self> {
         let mut me = Self {
-            cluster: Cluster::connect_with_credentials(transport, bootstrap, client_id, credentials)
-                .await?,
+            cluster: Cluster::connect_with_credentials(
+                transport,
+                bootstrap,
+                client_id,
+                credentials,
+            )
+            .await?,
             state: ProducerState::transactional(),
             transactional_id: Some(transactional_id.to_owned()),
             coordinator: None,
@@ -250,8 +261,13 @@ impl<T: Transport> Producer<T> {
         credentials: Option<crate::Credentials>,
     ) -> Result<Self> {
         let mut me = Self {
-            cluster: Cluster::connect_with_credentials(transport, bootstrap, client_id, credentials)
-                .await?,
+            cluster: Cluster::connect_with_credentials(
+                transport,
+                bootstrap,
+                client_id,
+                credentials,
+            )
+            .await?,
             state: ProducerState::idempotent(),
             transactional_id: None,
             coordinator: None,
@@ -1079,7 +1095,10 @@ impl<T: Transport> Producer<T> {
             }
             match self.encode_for(&key.0, key.1, &staged.records) {
                 Ok(batch) => {
-                    self.pending.entry(key.clone()).or_default().push_back(batch);
+                    self.pending
+                        .entry(key.clone())
+                        .or_default()
+                        .push_back(batch);
                 }
                 Err(e) => {
                     self.staged.insert(key.clone(), staged);

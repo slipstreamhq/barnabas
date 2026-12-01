@@ -185,7 +185,11 @@ pub fn push_join(error_code: i16, generation_id: i32, member_id: &str, leader_id
 
 /// Queue a scripted `SyncGroup` response for topic `"t"`.
 pub fn push_sync(error_code: i16, partitions: Vec<i32>) {
-    WORLD.with(|w| w.borrow_mut().sync_queue.push_back((error_code, partitions)));
+    WORLD.with(|w| {
+        w.borrow_mut()
+            .sync_queue
+            .push_back((error_code, partitions))
+    });
 }
 
 /// Queue a scripted `Heartbeat` response error code.
@@ -536,8 +540,7 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
             encode(api_key, version, &header, &r)
         }
         ApiKey::TxnOffsetCommit => {
-            let req =
-                TxnOffsetCommitRequest::decode(&mut buf, version).expect("txn offset commit");
+            let req = TxnOffsetCommitRequest::decode(&mut buf, version).expect("txn offset commit");
             let mut r = TxnOffsetCommitResponse::default();
             r.topics = req
                 .topics
@@ -680,8 +683,7 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
                     .unwrap_or_default()
                     .iter()
                     .map(|t| {
-                        let mut topic =
-                            offset_fetch_response::OffsetFetchResponseTopic::default();
+                        let mut topic = offset_fetch_response::OffsetFetchResponseTopic::default();
                         topic.name = t.name.clone();
                         topic.partitions = t
                             .partition_indexes
@@ -709,8 +711,7 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
                 .topics
                 .iter()
                 .map(|t| {
-                    let mut topic =
-                        offset_commit_response::OffsetCommitResponseTopic::default();
+                    let mut topic = offset_commit_response::OffsetCommitResponseTopic::default();
                     topic.name = t.name.clone();
                     topic.partitions = t
                         .partitions
@@ -794,17 +795,15 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
                                 .split(',')
                                 .find_map(|p| p.strip_prefix("r="))
                                 .expect("client nonce");
-                            let server_first = format!("r={client_nonce}simserver,s=c2FsdA==,i=4096");
+                            let server_first =
+                                format!("r={client_nonce}simserver,s=c2FsdA==,i=4096");
                             world.scram_client_first_bare = Some(bare.to_owned());
                             world.scram_server_first = Some(server_first.clone());
                             r.auth_bytes = Bytes::from(server_first.into_bytes());
                         } else {
                             let bare = world.scram_client_first_bare.take().expect("bare");
                             let server_first = world.scram_server_first.take().expect("first");
-                            let final_without_proof = text
-                                .rsplit_once(",p=")
-                                .expect("proof")
-                                .0;
+                            let final_without_proof = text.rsplit_once(",p=").expect("proof").0;
                             let auth_msg = format!("{bare},{server_first},{final_without_proof}");
                             let sig = scram_sha256_server_sig(b"secret", b"salt", 4096, &auth_msg);
                             r.auth_bytes = Bytes::from(format!("v={sig}").into_bytes());
@@ -930,8 +929,9 @@ fn produce_response(
                     // 5-batch dedup window and modular 2^31 wraparound.
                     let expected = world.expected_sequence.entry(partition.index).or_insert(0);
                     let window = world.dedup_window.entry(partition.index).or_default();
-                    if let Some(&(_, _, prev_offset)) =
-                        window.iter().find(|&&(b, c, _)| b == base_sequence && c == count)
+                    if let Some(&(_, _, prev_offset)) = window
+                        .iter()
+                        .find(|&&(b, c, _)| b == base_sequence && c == count)
                     {
                         response.error_code = 46;
                         response.base_offset = prev_offset;
@@ -999,7 +999,12 @@ pub fn drive<F: std::future::Future>(fut: F) -> F::Output {
     futures_lite::future::block_on(fut)
 }
 
-fn scram_sha256_server_sig(password: &[u8], salt: &[u8], iterations: u32, auth_msg: &str) -> String {
+fn scram_sha256_server_sig(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    auth_msg: &str,
+) -> String {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 

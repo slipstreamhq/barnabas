@@ -818,7 +818,9 @@ fn consumer_builder_authenticates_bootstrap_connection() {
         let _consumer = barnabas_client::Consumer::<Sim>::builder(Sim)
             .bootstrap([BOOTSTRAP])
             .client_id("sim")
-            .credentials(barnabas_client::Credentials::scram_sha256("alice", "secret"))
+            .credentials(barnabas_client::Credentials::scram_sha256(
+                "alice", "secret",
+            ))
             .build()
             .await
             .expect("SCRAM bootstrap auth must succeed");
@@ -863,7 +865,11 @@ fn commit_transaction_flushes_staged_and_pending_before_end_txn() {
         assert_eq!(producer.queued(), 0);
 
         let j = journal();
-        assert_eq!(j.produced.len(), 2, "both batches must be persisted before commit");
+        assert_eq!(
+            j.produced.len(),
+            2,
+            "both batches must be persisted before commit"
+        );
         let last_produce = j
             .requests
             .iter()
@@ -914,7 +920,10 @@ fn abort_transaction_drops_staged_and_pending_without_leaking_to_next_txn() {
 
         // Transaction 2 must succeed cleanly and produce ONLY its own batch.
         producer.begin_transaction().expect("begin 2");
-        producer.send("t", 0, &records(1)).await.expect("send txn 2");
+        producer
+            .send("t", 0, &records(1))
+            .await
+            .expect("send txn 2");
         producer.commit_transaction().await.expect("commit 2");
 
         let j = journal();
@@ -944,7 +953,10 @@ fn abort_transaction_after_attempted_failure_bumps_epoch_and_recovers() {
     drive(async {
         let mut producer = transactional().await;
         producer.begin_transaction().expect("begin 1");
-        producer.enqueue("t", 0, &records(2)).await.expect("enqueue");
+        producer
+            .enqueue("t", 0, &records(2))
+            .await
+            .expect("enqueue");
         let err = producer.flush().await.expect_err("hung produce times out");
         assert!(matches!(err, barnabas_client::Error::Timeout { .. }));
         assert_eq!(producer.queued(), 1);
@@ -958,7 +970,10 @@ fn abort_transaction_after_attempted_failure_bumps_epoch_and_recovers() {
         );
 
         producer.begin_transaction().expect("begin 2");
-        producer.send("t", 0, &records(1)).await.expect("send txn 2");
+        producer
+            .send("t", 0, &records(1))
+            .await
+            .expect("send txn 2");
         producer.commit_transaction().await.expect("commit 2");
 
         let j = journal();
@@ -1047,7 +1062,10 @@ fn produce_round_robins_null_keys_and_send_ready_keeps_partial_siblings_staged()
         // Must spread across partitions 0, 1, 2, 3!
         for _ in 0..4 {
             producer
-                .produce("t", ProducerRecord::new(None, Some(Bytes::from_static(b"abcd"))))
+                .produce(
+                    "t",
+                    ProducerRecord::new(None, Some(Bytes::from_static(b"abcd"))),
+                )
                 .await
                 .expect("produce");
         }
@@ -1060,7 +1078,10 @@ fn produce_round_robins_null_keys_and_send_ready_keeps_partial_siblings_staged()
         // Pushing a 2nd record to p0 hits batch_size (40 >= 40) and must flush
         // ONLY p0, leaving partitions 1, 2, 3 still staged!
         producer
-            .produce("t", ProducerRecord::new(None, Some(Bytes::from_static(b"efgh"))))
+            .produce(
+                "t",
+                ProducerRecord::new(None, Some(Bytes::from_static(b"efgh"))),
+            )
             .await
             .expect("produce 5th");
         assert_eq!(
@@ -1070,7 +1091,11 @@ fn produce_round_robins_null_keys_and_send_ready_keeps_partial_siblings_staged()
         );
 
         let j = journal();
-        assert_eq!(j.produced, vec![(0, 0, 2)], "only partition 0 should have flushed");
+        assert_eq!(
+            j.produced,
+            vec![(0, 0, 2)],
+            "only partition 0 should have flushed"
+        );
     });
 }
 
@@ -1086,9 +1111,15 @@ fn mid_window_disconnect_with_persisted_batch_recovers_via_duplicate_sequence() 
         let mut producer = transactional().await;
         producer.begin_transaction().expect("begin");
         for _ in 0..3 {
-            producer.enqueue("t", 0, &records(2)).await.expect("enqueue");
+            producer
+                .enqueue("t", 0, &records(2))
+                .await
+                .expect("enqueue");
         }
-        let written = producer.flush().await.expect("flush must recover via dedup");
+        let written = producer
+            .flush()
+            .await
+            .expect("flush must recover via dedup");
         assert_eq!(written.len(), 3);
         assert!(!matches!(producer.state(), barnabas_core::TxnState::Fatal));
 
@@ -1115,7 +1146,10 @@ fn duplicate_sequence_on_first_attempt_still_fences() {
     drive(async {
         let mut producer = transactional().await;
         producer.begin_transaction().expect("begin");
-        producer.enqueue("t", 0, &records(1)).await.expect("enqueue");
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue");
         let err = producer
             .flush()
             .await
@@ -1154,8 +1188,14 @@ fn fencing_after_earlier_round_error_is_not_masked() {
     drive(async {
         let mut producer = transactional().await;
         producer.begin_transaction().expect("begin");
-        producer.enqueue("t", 0, &records(1)).await.expect("enqueue 0");
-        producer.enqueue("t", 0, &records(1)).await.expect("enqueue 1");
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue 0");
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue 1");
         let err = producer
             .flush()
             .await
@@ -1178,7 +1218,10 @@ fn missing_partition_in_produce_response_fails_with_codec_error() {
     drive(async {
         let mut producer = transactional().await;
         producer.begin_transaction().expect("begin");
-        producer.enqueue("t", 0, &records(1)).await.expect("enqueue");
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue");
         let err = producer
             .flush()
             .await
@@ -1383,10 +1426,16 @@ fn send_returns_offset_of_its_own_partition_when_other_batches_pending() {
         let mut producer = transactional().await;
         producer.begin_transaction().expect("begin");
         // Enqueue 3 records on partition 0 (will get base_offset 0..3).
-        producer.enqueue("t", 0, &records(3)).await.expect("enqueue");
+        producer
+            .enqueue("t", 0, &records(3))
+            .await
+            .expect("enqueue");
         // Send 1 record on partition 1 (will get base_offset 3).
         let off = producer.send("t", 1, &records(1)).await.expect("send");
-        assert_eq!(off, 3, "send must return partition 1's offset (3), not partition 0's (0)");
+        assert_eq!(
+            off, 3,
+            "send must return partition 1's offset (3), not partition 0's (0)"
+        );
     });
 }
 
@@ -1418,7 +1467,10 @@ fn consumer_poll_does_not_advance_positions_on_partial_error() {
             (1, 0, Some(Bytes::from(bad_batch))),
         ]);
 
-        let err = consumer.poll().await.expect_err("corrupt p1 must fail poll");
+        let err = consumer
+            .poll()
+            .await
+            .expect_err("corrupt p1 must fail poll");
         assert!(matches!(err, barnabas_client::Error::Core(_)));
         assert_eq!(
             consumer.position_of("t", 0),
@@ -1516,7 +1568,11 @@ fn cooperative_rebalance_emits_revocation_and_preserves_retained_offsets() {
             Some(42),
             "retained partition p0 must keep its live offset 42, not reset to committed 10"
         );
-        assert_eq!(consumer.position_of("t", 1), None, "revoked p1 must be removed");
+        assert_eq!(
+            consumer.position_of("t", 1),
+            None,
+            "revoked p1 must be removed"
+        );
     });
 }
 
@@ -1545,7 +1601,10 @@ fn consumer_fetch_not_leader_refreshes_without_failing_siblings() {
             (1, 6, None), // NOT_LEADER_OR_FOLLOWER
         ]);
 
-        let groups = consumer.poll().await.expect("healthy sibling p0 must succeed");
+        let groups = consumer
+            .poll()
+            .await
+            .expect("healthy sibling p0 must succeed");
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].partition, 0);
         assert_eq!(groups[0].len(), 2);

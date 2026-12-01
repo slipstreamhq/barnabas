@@ -102,7 +102,9 @@ pub enum ProducerError {
     #[error("batch record count must be positive, got {0}")]
     InvalidCount(i32),
 
-    #[error("a transaction end ({committed}) is already in progress; retry the same end operation")]
+    #[error(
+        "a transaction end ({committed}) is already in progress; retry the same end operation"
+    )]
     TransactionEnding { committed: bool },
 
     #[error("the producer is fenced or out of sequence and must be re-initialised")]
@@ -642,7 +644,13 @@ mod tests {
 
         p.sequences.insert(("t".to_owned(), 0), i32::MAX - 1);
         let range = p.allocate("t", 0, 3).expect("wraparound allocate");
-        assert_eq!(range, SequenceRange { base: i32::MAX - 1, count: 3 });
+        assert_eq!(
+            range,
+            SequenceRange {
+                base: i32::MAX - 1,
+                count: 3
+            }
+        );
         assert_eq!(range.end(), 1);
         assert_eq!(p.next_sequence("t", 0), 1);
     }

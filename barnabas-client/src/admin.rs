@@ -109,8 +109,13 @@ impl<T: Transport> Admin<T> {
         credentials: Option<crate::Credentials>,
     ) -> Result<Self> {
         Ok(Self {
-            cluster: Cluster::connect_with_credentials(transport, bootstrap, client_id, credentials)
-                .await?,
+            cluster: Cluster::connect_with_credentials(
+                transport,
+                bootstrap,
+                client_id,
+                credentials,
+            )
+            .await?,
             timeout_ms: 30_000,
         })
     }

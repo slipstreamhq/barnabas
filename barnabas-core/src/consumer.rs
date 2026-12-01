@@ -151,9 +151,9 @@ pub fn filter(
                 || (read_committed && r.offset >= last_stable_offset)
         })
     {
-        let next_offset = records
-            .last()
-            .map_or(fetch_offset, |r| fetch_offset.max(r.offset.saturating_add(1)));
+        let next_offset = records.last().map_or(fetch_offset, |r| {
+            fetch_offset.max(r.offset.saturating_add(1))
+        });
         return Fetched {
             records,
             next_offset,
