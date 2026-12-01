@@ -90,8 +90,12 @@ impl barnabas_client::Transport for Tokio {
 /// A cluster handle on tokio.
 pub type Cluster = barnabas_client::Cluster<Tokio>;
 
-/// An assign-only consumer on tokio.
-pub type Consumer = barnabas_client::Consumer<Tokio>;
+/// An assign-only or group consumer on tokio (`Send`).
+pub type Consumer = barnabas_client::Consumer<
+    Tokio,
+    dyn RebalanceListener + Send,
+    dyn barnabas_core::group::Assignor + Send,
+>;
 
 /// An idempotent, optionally transactional producer on tokio.
 pub type Producer = barnabas_client::Producer<Tokio>;
@@ -206,5 +210,23 @@ mod tests {
         assert_eq!(&reply, b"hello");
 
         server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn transport_reports_unencrypted_and_refuses_sasl_plain() {
+        assert!(!Tokio.is_encrypted());
+        let err = Cluster::connect_with_credentials(
+            Tokio,
+            &["127.0.0.1:1".to_owned()],
+            "plain-check",
+            Some(Credentials::plain("alice", "secret")),
+        )
+        .await
+        .err()
+        .expect("SASL/PLAIN must be rejected on unencrypted Tokio");
+        assert!(
+            matches!(err, Error::Sasl(_)),
+            "expected Error::Sasl before connecting, got: {err}"
+        );
     }
 }

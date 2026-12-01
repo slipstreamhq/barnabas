@@ -22,6 +22,15 @@ pub use rustls::{ClientConfig, RootCertStore};
 
 use crate::Glommio;
 
+fn validate_port(addr: &str, port: &str) -> io::Result<()> {
+    port.parse::<u16>().map(|_| ()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid port in address: {addr:?}"),
+        )
+    })
+}
+
 fn extract_host(addr: &str) -> io::Result<&str> {
     if let Some(rest) = addr.strip_prefix('[') {
         let Some((host, tail)) = rest.split_once(']') else {
@@ -30,7 +39,9 @@ fn extract_host(addr: &str) -> io::Result<&str> {
                 format!("unclosed IPv6 bracket in address: {addr:?}"),
             ));
         };
-        if !tail.is_empty() && !tail.starts_with(':') {
+        if let Some(port) = tail.strip_prefix(':') {
+            validate_port(addr, port)?;
+        } else if !tail.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("unexpected trailing characters after ']' in address: {addr:?}"),
@@ -47,7 +58,11 @@ fn extract_host(addr: &str) -> io::Result<&str> {
     if addr.parse::<IpAddr>().is_ok() {
         return Ok(addr);
     }
-    Ok(addr.rsplit_once(':').map_or(addr, |(host, _)| host))
+    if let Some((host, port)) = addr.rsplit_once(':') {
+        validate_port(addr, port)?;
+        return Ok(host);
+    }
+    Ok(addr)
 }
 
 fn server_name_for(addr: &str) -> io::Result<ServerName<'static>> {
@@ -144,6 +159,10 @@ impl barnabas_client::Transport for GlommioTls {
 
     async fn sleep(dur: Duration) {
         glommio::timer::sleep(dur).await;
+    }
+
+    fn is_encrypted(&self) -> bool {
+        true
     }
 }
 
@@ -293,14 +312,44 @@ mod tests {
         for bad in [
             "[::1",
             "[::1]garbage",
+            "[::1]:badport",
+            "[::1]:",
+            "[::1]:99999",
             "[]:9092",
             "[not-an-ip]:9092",
+            "broker.example.com:badport",
+            "broker.example.com:",
+            "broker.example.com:70000",
             ":9092",
             "",
         ] {
             let err = server_name_for(bad).expect_err(bad);
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "for {bad:?}");
         }
+    }
+
+    #[glommio::test]
+    async fn transport_reports_encrypted_and_allows_sasl_plain_past_tls_gate() {
+        let tls = GlommioTls::new();
+        assert!(tls.is_encrypted());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+
+        let err = TlsCluster::connect_with_credentials(
+            tls,
+            &[closed_addr.to_string()],
+            "plain-tls-check",
+            Some(crate::Credentials::plain("alice", "secret")),
+        )
+        .await
+        .err()
+        .expect("closed port must fail connect");
+        assert!(
+            matches!(err, crate::Error::Connect { .. }),
+            "encrypted transport must pass the SASL/PLAIN gate and fail on TCP connect, got: {err}"
+        );
     }
 
     #[test]

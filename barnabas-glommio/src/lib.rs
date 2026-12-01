@@ -301,4 +301,22 @@ mod tests {
 
         server.await;
     }
+
+    #[glommio::test]
+    async fn transport_reports_unencrypted_and_refuses_sasl_plain() {
+        assert!(!Glommio.is_encrypted());
+        let err = Cluster::connect_with_credentials(
+            Glommio,
+            &["127.0.0.1:1".to_owned()],
+            "plain-check",
+            Some(Credentials::plain("alice", "secret")),
+        )
+        .await
+        .err()
+        .expect("SASL/PLAIN must be rejected on unencrypted Glommio");
+        assert!(
+            matches!(err, Error::Sasl(_)),
+            "expected Error::Sasl before connecting, got: {err}"
+        );
+    }
 }

@@ -80,42 +80,44 @@ async fn a_single_member_is_assigned_every_partition() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a Kafka broker on localhost:9092"]
 async fn two_members_split_the_partitions_without_overlap() {
+    type SendClassic = ClassicProtocol<dyn barnabas_core::group::Assignor + Send>;
+
     let topic = unique("group2");
     let group = unique("g2");
     let mut prod = TestProducer::connect(&broker(), &topic).await;
     prod.create_topic_with_partitions(4).await;
 
-    let mut cluster_a =
-        barnabas_tokio::Cluster::connect(barnabas_tokio::Tokio, &bootstrap(), "member-a")
-            .await
-            .expect("cluster a");
-    let mut cluster_b =
-        barnabas_tokio::Cluster::connect(barnabas_tokio::Tokio, &bootstrap(), "member-b")
-            .await
-            .expect("cluster b");
+    async fn join_member(
+        client_id: &'static str,
+        group: String,
+        topic: String,
+    ) -> (
+        Vec<barnabas_core::group::TopicPartition>,
+        SendClassic,
+        barnabas_tokio::Cluster,
+    ) {
+        let mut cluster =
+            barnabas_tokio::Cluster::connect(barnabas_tokio::Tokio, &bootstrap(), client_id)
+                .await
+                .expect("cluster");
+        let mut proto = SendClassic::with_assignor(group, vec![topic], Box::new(RangeAssignor));
+        proto.set_rebalance_timeout(10_000);
+        proto.set_session_timeout(10_000);
 
-    let mut a = ClassicProtocol::new(group.clone(), vec![topic.clone()], Box::new(RangeAssignor));
-    let mut b = ClassicProtocol::new(group.clone(), vec![topic.clone()], Box::new(RangeAssignor));
-    for p in [&mut a, &mut b] {
-        p.set_rebalance_timeout(10_000);
-        p.set_session_timeout(10_000);
+        for _ in 0..60 {
+            if let Membership::Assigned(p) = proto.advance(&mut cluster).await.expect("advance") {
+                return (p, proto, cluster);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{client_id} was assigned nothing");
     }
 
-    let mut assigned_a = Vec::new();
-    let mut assigned_b = Vec::new();
-    for _ in 0..60 {
-        let (ra, rb) = tokio::join!(a.advance(&mut cluster_a), b.advance(&mut cluster_b));
-        if let Membership::Assigned(p) = ra.expect("a") {
-            assigned_a = p;
-        }
-        if let Membership::Assigned(p) = rb.expect("b") {
-            assigned_b = p;
-        }
-        if !assigned_a.is_empty() && !assigned_b.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let task_a = tokio::spawn(join_member("member-a", group.clone(), topic.clone()));
+    let task_b = tokio::spawn(join_member("member-b", group, topic));
+
+    let ((assigned_a, mut a, mut cluster_a), (assigned_b, mut b, mut cluster_b)) =
+        tokio::try_join!(task_a, task_b).expect("member tasks");
 
     assert!(!assigned_a.is_empty(), "member a was assigned nothing");
     assert!(!assigned_b.is_empty(), "member b was assigned nothing");
@@ -458,79 +460,74 @@ async fn cooperative_rebalancing_never_drops_everything() {
     let held_a = Arc::new(AtomicUsize::new(0));
     let held_b = Arc::new(AtomicUsize::new(0));
 
-    // Uses `LocalSet` until `Consumer` carries `Send` trait-object bounds on
-    // `barnabas-tokio` (Phase 2B), at which point these can use `tokio::spawn`.
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let task_a = tokio::task::spawn_local(member(
-                "coop-1",
-                group.clone(),
-                topic.clone(),
-                Arc::clone(&held_a),
-                Arc::clone(&stop),
-            ));
+    // Spawn each consumer onto tokio's multi-threaded work-stealing pool —
+    // live proof that `barnabas_tokio::Consumer` and its futures are `Send`.
+    let task_a = tokio::spawn(member(
+        "coop-1",
+        group.clone(),
+        topic.clone(),
+        Arc::clone(&held_a),
+        Arc::clone(&stop),
+    ));
 
-            for _ in 0..100 {
-                if held_a.load(Ordering::Relaxed) == 4 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..100 {
+        if held_a.load(Ordering::Relaxed) == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        held_a.load(Ordering::Relaxed),
+        4,
+        "the first member should take all four"
+    );
+
+    let task_b = tokio::spawn(member(
+        "coop-2",
+        group.clone(),
+        topic.clone(),
+        Arc::clone(&held_b),
+        Arc::clone(&stop),
+    ));
+
+    let mut floor = 4usize;
+    let mut stable_for = 0;
+    for _ in 0..200 {
+        let (a, b) = (
+            held_a.load(Ordering::Relaxed),
+            held_b.load(Ordering::Relaxed),
+        );
+        if a > 0 {
+            floor = floor.min(a);
+        }
+        if a + b == 4 && a > 0 && b > 0 {
+            stable_for += 1;
+            if stable_for >= 5 {
+                break;
             }
-            assert_eq!(
-                held_a.load(Ordering::Relaxed),
-                4,
-                "the first member should take all four"
-            );
+        } else {
+            stable_for = 0;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
-            let task_b = tokio::task::spawn_local(member(
-                "coop-2",
-                group.clone(),
-                topic.clone(),
-                Arc::clone(&held_b),
-                Arc::clone(&stop),
-            ));
+    let (a, b) = (
+        held_a.load(Ordering::Relaxed),
+        held_b.load(Ordering::Relaxed),
+    );
+    stop.store(true, Ordering::Relaxed);
+    let _ = tokio::try_join!(task_a, task_b).expect("member tasks");
 
-            let mut floor = 4usize;
-            let mut stable_for = 0;
-            for _ in 0..200 {
-                let (a, b) = (
-                    held_a.load(Ordering::Relaxed),
-                    held_b.load(Ordering::Relaxed),
-                );
-                if a > 0 {
-                    floor = floor.min(a);
-                }
-                if a + b == 4 && a > 0 && b > 0 {
-                    stable_for += 1;
-                    if stable_for >= 5 {
-                        break;
-                    }
-                } else {
-                    stable_for = 0;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-
-            let (a, b) = (
-                held_a.load(Ordering::Relaxed),
-                held_b.load(Ordering::Relaxed),
-            );
-            stop.store(true, Ordering::Relaxed);
-            let _ = tokio::join!(task_a, task_b);
-
-            assert_eq!(
-                a + b,
-                4,
-                "every partition must be held by exactly one: {a} + {b}"
-            );
-            assert!(a > 0 && b > 0, "the four should be shared: {a} + {b}");
-            assert!(
-                floor > 0,
-                "the incumbent dropped to zero partitions — that is an eager rebalance"
-            );
-        })
-        .await;
+    assert_eq!(
+        a + b,
+        4,
+        "every partition must be held by exactly one: {a} + {b}"
+    );
+    assert!(a > 0 && b > 0, "the four should be shared: {a} + {b}");
+    assert!(
+        floor > 0,
+        "the incumbent dropped to zero partitions — that is an eager rebalance"
+    );
 }
 
 /// `committed` reads back what `commit` wrote, and says **nothing** for a

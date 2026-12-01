@@ -60,13 +60,15 @@ fn unique_topic(prefix: &str) -> String {
     format!("barnabas-{prefix}-{nanos}")
 }
 
-/// Multi-threaded on purpose — see the producer tests.
-fn run<F: std::future::Future<Output = ()>>(fut: impl FnOnce() -> F + 'static) {
+/// Multi-threaded on purpose, spawned onto worker threads to exercise `Send`.
+fn run<F: std::future::Future<Output = ()> + Send + 'static>(
+    fut: impl FnOnce() -> F + Send + 'static,
+) {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("build runtime")
-        .block_on(async move { fut().await });
+        .block_on(async move { tokio::spawn(fut()).await.expect("test task") });
 }
 
 #[test]

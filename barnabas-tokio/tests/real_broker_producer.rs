@@ -39,15 +39,17 @@ fn unique(prefix: &str) -> String {
     format!("barnabas-{prefix}-{nanos}")
 }
 
-/// The whole runtime difference in this file. Multi-threaded on purpose: the
-/// tokio binding's handles are `Send`, and a current-thread runtime would not
-/// exercise that.
-fn run<F: std::future::Future<Output = ()>>(fut: impl FnOnce() -> F + 'static) {
+/// The whole runtime difference in this file. Multi-threaded on purpose and
+/// spawned via `tokio::spawn`: the tokio binding's handles and futures are
+/// `Send`, and a current-thread `block_on` would not exercise that.
+fn run<F: std::future::Future<Output = ()> + Send + 'static>(
+    fut: impl FnOnce() -> F + Send + 'static,
+) {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("build runtime")
-        .block_on(async move { fut().await });
+        .block_on(async move { tokio::spawn(fut()).await.expect("test task") });
 }
 
 fn records(values: &[&str]) -> Vec<ProducerRecord> {
