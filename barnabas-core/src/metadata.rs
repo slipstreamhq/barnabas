@@ -30,11 +30,21 @@ pub struct BrokerAddr {
     pub port: i32,
 }
 
+/// Format a `host` and `port` as `host:port`, bracketing IPv6 literals.
+#[must_use]
+pub fn format_host_port(host: &str, port: i32) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 impl BrokerAddr {
-    /// `host:port`, ready for a connect.
+    /// `host:port`, ready for a connect (IPv6 hosts are bracketed).
     #[must_use]
     pub fn addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        format_host_port(&self.host, self.port)
     }
 }
 
@@ -337,5 +347,24 @@ mod tests {
             md.broker(1).is_some(),
             "the broker itself is still reachable and its connection stays open"
         );
+    }
+
+    /// Regression test (#25): IPv6 hosts must be bracketed when formatted as
+    /// `host:port`, or TCP connect and TLS SNI parsing both fail.
+    #[test]
+    fn ipv6_broker_addr_is_bracketed() {
+        let b = BrokerAddr {
+            node_id: 1,
+            host: "::1".to_owned(),
+            port: 9092,
+        };
+        assert_eq!(b.addr(), "[::1]:9092");
+
+        let already = BrokerAddr {
+            node_id: 2,
+            host: "[fe80::1]".to_owned(),
+            port: 9092,
+        };
+        assert_eq!(already.addr(), "[fe80::1]:9092");
     }
 }

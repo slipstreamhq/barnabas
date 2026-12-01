@@ -62,7 +62,7 @@ impl FrameDecoder {
         }
         let len = i32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
         let len = usize::try_from(len).unwrap_or(0).min(self.max_frame);
-        (4 + len).saturating_sub(self.buf.len())
+        len.saturating_add(4).saturating_sub(self.buf.len())
     }
 
     /// Take the next complete frame, if one has arrived.
@@ -88,7 +88,7 @@ impl FrameDecoder {
                 limit: self.max_frame,
             });
         }
-        if self.buf.len() < 4 + len {
+        if self.buf.len() - 4 < len {
             return Ok(None);
         }
         self.buf.advance(4);
@@ -198,5 +198,15 @@ mod tests {
         let mut dec = FrameDecoder::default();
         dec.push(&(-1i32).to_be_bytes());
         assert!(matches!(dec.next_frame(), Err(Error::FrameTooLarge { .. })));
+    }
+
+    /// Regression test (#30): a huge `max_frame` combined with a large length
+    /// prefix must never overflow `4 + len`.
+    #[test]
+    fn large_max_frame_does_not_overflow_needed_or_next_frame() {
+        let mut dec = FrameDecoder::new(usize::MAX);
+        dec.push(&i32::MAX.to_be_bytes());
+        assert_eq!(dec.needed(), i32::MAX as usize);
+        assert!(dec.next_frame().unwrap().is_none());
     }
 }

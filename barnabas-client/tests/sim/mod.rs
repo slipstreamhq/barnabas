@@ -95,6 +95,24 @@ struct World {
     faults: Vec<Fault>,
     closes: Vec<Close>,
     hangs: Vec<Hang>,
+    /// Number of `Produce` requests where the broker persists the batch to the
+    /// log AND THEN drops the socket before sending the response (ambiguous drop).
+    drop_after_persist: usize,
+    /// When true, omit the partition response in the next `ProduceResponse`.
+    omit_produce_partition: bool,
+    /// Advertised `(api_key, min_version, max_version)` overrides for `ApiVersions`.
+    api_versions: Vec<(ApiKey, i16, i16)>,
+    /// Scripted `(partition, error_code, Option<Bytes>)` entries returned by the next `Fetch`.
+    fetch_queue: VecDeque<Vec<(i32, i16, Option<Bytes>)>>,
+    /// Scripted cooperative/eager group protocol responses.
+    /// `JoinGroup` responses: `(error_code, generation_id, member_id, leader_id)`.
+    join_queue: VecDeque<(i16, i32, String, String)>,
+    /// `SyncGroup` responses: `(error_code, Vec<i32> partitions of "t")`.
+    sync_queue: VecDeque<(i16, Vec<i32>)>,
+    /// `Heartbeat` error codes.
+    heartbeat_queue: VecDeque<i16>,
+    /// Committed offsets stored by partition.
+    committed_offsets: std::collections::HashMap<i32, i64>,
     journal: Journal,
     /// Offsets handed out per partition, so base offsets advance like a log.
     next_offset: i64,
@@ -103,6 +121,13 @@ struct World {
     /// The next sequence number each partition will accept. A real broker keeps
     /// this per producer id; one producer at a time is all the simulator needs.
     expected_sequence: std::collections::HashMap<i32, i32>,
+    /// Last 5 accepted `(base_seq, count, base_offset)` batches per partition
+    /// (broker dedup cache).
+    dedup_window: std::collections::HashMap<i32, VecDeque<(i32, i32, i64)>>,
+    /// Active SASL mechanism and SCRAM-SHA-256 server state for the current auth handshake.
+    sasl_mechanism: Option<String>,
+    scram_client_first_bare: Option<String>,
+    scram_server_first: Option<String>,
 }
 
 thread_local! {
@@ -123,6 +148,59 @@ pub fn start_with(faults: Vec<Fault>, closes: Vec<Close>, hangs: Vec<Hang>) {
             hangs,
             ..World::default()
         };
+    });
+}
+
+/// Configure `ApiVersions` ranges advertised by the simulated broker.
+pub fn set_api_versions(versions: Vec<(ApiKey, i16, i16)>) {
+    WORLD.with(|w| w.borrow_mut().api_versions = versions);
+}
+
+/// Drop the connection AFTER persisting the next `n` `Produce` requests.
+pub fn set_drop_after_persist(n: usize) {
+    WORLD.with(|w| w.borrow_mut().drop_after_persist = n);
+}
+
+/// Make the next `ProduceResponse` omit its partition response entries.
+pub fn set_omit_produce_partition(omit: bool) {
+    WORLD.with(|w| w.borrow_mut().omit_produce_partition = omit);
+}
+
+/// Queue a scripted `Fetch` response (`(partition, error_code, Option<records>)`).
+pub fn push_fetch(parts: Vec<(i32, i16, Option<Bytes>)>) {
+    WORLD.with(|w| w.borrow_mut().fetch_queue.push_back(parts));
+}
+
+/// Queue a scripted `JoinGroup` response.
+pub fn push_join(error_code: i16, generation_id: i32, member_id: &str, leader_id: &str) {
+    WORLD.with(|w| {
+        w.borrow_mut().join_queue.push_back((
+            error_code,
+            generation_id,
+            member_id.to_owned(),
+            leader_id.to_owned(),
+        ))
+    });
+}
+
+/// Queue a scripted `SyncGroup` response for topic `"t"`.
+pub fn push_sync(error_code: i16, partitions: Vec<i32>) {
+    WORLD.with(|w| {
+        w.borrow_mut()
+            .sync_queue
+            .push_back((error_code, partitions))
+    });
+}
+
+/// Queue a scripted `Heartbeat` response error code.
+pub fn push_heartbeat(error_code: i16) {
+    WORLD.with(|w| w.borrow_mut().heartbeat_queue.push_back(error_code));
+}
+
+/// Pre-seed a committed offset for partition `p` on topic `"t"`.
+pub fn set_committed_offset(partition: i32, offset: i64) {
+    WORLD.with(|w| {
+        w.borrow_mut().committed_offsets.insert(partition, offset);
     });
 }
 
@@ -196,6 +274,12 @@ impl Transport for Sim {
     }
 
     async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
+        if stream.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated broker closed the connection",
+            ));
+        }
         match WORLD.with(|w| handle(&mut w.borrow_mut(), buf)) {
             Answer::Bytes(response) => stream.inbox.extend(response),
             Answer::Closed => stream.closed = true,
@@ -209,6 +293,124 @@ impl Transport for Sim {
     /// **No clock.** Retry backoff is free, so an adversarial test that forces
     /// forty retries runs in microseconds and deterministically.
     async fn sleep(_dur: Duration) {}
+}
+
+/// A simulated TLS-wrapped transport (`is_encrypted() == true`).
+pub struct EncryptedSim;
+
+impl Transport for EncryptedSim {
+    type Stream = SimStream;
+
+    fn is_encrypted(&self) -> bool {
+        true
+    }
+
+    async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
+        Sim.connect(addr).await
+    }
+
+    async fn read(stream: &mut Self::Stream, buf: &mut [u8]) -> io::Result<usize> {
+        Sim::read(stream, buf).await
+    }
+
+    async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
+        Sim::write_all(stream, buf).await
+    }
+
+    async fn sleep(dur: Duration) {
+        Sim::sleep(dur).await;
+    }
+}
+
+/// A transport that yields `Poll::Pending` once before reading when armed,
+/// letting a test drop/cancel a future mid-call after the request was written.
+#[derive(Clone)]
+pub struct YieldOnReadSim {
+    pub armed: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+pub struct YieldStream {
+    inner: SimStream,
+    armed: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+struct YieldOnce(bool);
+impl std::future::Future for YieldOnce {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 {
+            std::task::Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}
+
+impl Transport for YieldOnReadSim {
+    type Stream = YieldStream;
+
+    async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
+        Ok(YieldStream {
+            inner: Sim.connect(addr).await?,
+            armed: std::rc::Rc::clone(&self.armed),
+        })
+    }
+
+    async fn read(stream: &mut Self::Stream, buf: &mut [u8]) -> io::Result<usize> {
+        if stream.armed.replace(false) {
+            YieldOnce(false).await;
+        }
+        Sim::read(&mut stream.inner, buf).await
+    }
+
+    async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
+        Sim::write_all(&mut stream.inner, buf).await
+    }
+
+    async fn sleep(_dur: Duration) {
+        // Keep the timeout pending so dropping the future tests true
+        // caller-side cancellation rather than timeout expiry.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Encode a valid magic-2 RecordBatch for `Fetch` simulator tests.
+pub fn encode_fetch_batch(base_offset: i64, count: usize) -> Bytes {
+    use kafka_protocol::records::{
+        Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+    };
+    let records: Vec<Record> = (0..count)
+        .map(|i| Record {
+            transactional: false,
+            control: false,
+            partition_leader_epoch: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            timestamp_type: TimestampType::Creation,
+            offset: base_offset + i as i64,
+            sequence: i as i32,
+            timestamp: 1000,
+            key: None,
+            value: Some(Bytes::from(format!("v{i}"))),
+            headers: Default::default(),
+        })
+        .collect();
+    let mut buf = BytesMut::new();
+    RecordBatchEncoder::encode(
+        &mut buf,
+        records.iter(),
+        &RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        },
+    )
+    .expect("encode fetch batch");
+    buf.freeze()
 }
 
 /// What the scripted broker does with a request.
@@ -253,6 +455,17 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         ApiKey::ApiVersions => encode(api_key, version, &header, &{
             let mut r = ApiVersionsResponse::default();
             r.error_code = fault.unwrap_or(0);
+            r.api_keys = world
+                .api_versions
+                .iter()
+                .map(|&(k, min, max)| {
+                    let mut entry = api_versions_response::ApiVersion::default();
+                    entry.api_key = k as i16;
+                    entry.min_version = min;
+                    entry.max_version = max;
+                    entry
+                })
+                .collect();
             r
         }),
         ApiKey::Metadata => {
@@ -261,10 +474,19 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         }
         ApiKey::FindCoordinator => encode(api_key, version, &header, &{
             let mut r = FindCoordinatorResponse::default();
-            r.error_code = fault.unwrap_or(0);
-            r.node_id = BrokerId(1);
-            r.host = StrBytes::from_static_str("broker-1");
-            r.port = 9092;
+            if version >= 4 {
+                let mut c = find_coordinator_response::Coordinator::default();
+                c.error_code = fault.unwrap_or(0);
+                c.node_id = BrokerId(1);
+                c.host = StrBytes::from_static_str("broker-1");
+                c.port = 9092;
+                r.coordinators = vec![c];
+            } else {
+                r.error_code = fault.unwrap_or(0);
+                r.node_id = BrokerId(1);
+                r.host = StrBytes::from_static_str("broker-1");
+                r.port = 9092;
+            }
             r
         }),
         ApiKey::InitProducerId => encode(api_key, version, &header, &{
@@ -272,31 +494,75 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
             r.error_code = fault.unwrap_or(0);
             if r.error_code == 0 {
                 world.epoch += 1;
+                world.expected_sequence.clear();
+                world.dedup_window.clear();
             }
             r.producer_id = ProducerId(7);
             r.producer_epoch = world.epoch;
             r
         }),
         ApiKey::AddPartitionsToTxn => {
-            let enrolled = AddPartitionsToTxnRequest::decode(&mut buf.clone(), version)
-                .map(|r| {
-                    r.v3_and_below_topics
-                        .iter()
-                        .map(|t| t.partitions.len())
-                        .sum::<usize>()
-                })
-                .unwrap_or(0);
+            let req = AddPartitionsToTxnRequest::decode(&mut buf, version)
+                .expect("add partitions to txn");
+            let enrolled: usize = req
+                .v3_and_below_topics
+                .iter()
+                .map(|t| t.partitions.len())
+                .sum();
             world.journal.enroll_widths.push(enrolled);
-            let mut partition =
-                add_partitions_to_txn_response::AddPartitionsToTxnPartitionResult::default();
-            partition.partition_index = 0;
-            partition.partition_error_code = fault.unwrap_or(0);
-            let mut topic =
-                add_partitions_to_txn_response::AddPartitionsToTxnTopicResult::default();
-            topic.name = TopicName(StrBytes::from_static_str("t"));
-            topic.results_by_partition = vec![partition];
             let mut r = AddPartitionsToTxnResponse::default();
-            r.results_by_topic_v3_and_below = vec![topic];
+            r.results_by_topic_v3_and_below = req
+                .v3_and_below_topics
+                .iter()
+                .map(|t| {
+                    let mut topic =
+                        add_partitions_to_txn_response::AddPartitionsToTxnTopicResult::default();
+                    topic.name = t.name.clone();
+                    topic.results_by_partition = t
+                        .partitions
+                        .iter()
+                        .map(|&p| {
+                            let mut part = add_partitions_to_txn_response::AddPartitionsToTxnPartitionResult::default();
+                            part.partition_index = p;
+                            part.partition_error_code = fault.unwrap_or(0);
+                            part
+                        })
+                        .collect();
+                    topic
+                })
+                .collect();
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::AddOffsetsToTxn => {
+            let _req = AddOffsetsToTxnRequest::decode(&mut buf, version).expect("add offsets");
+            let mut r = AddOffsetsToTxnResponse::default();
+            r.error_code = fault.unwrap_or(0);
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::TxnOffsetCommit => {
+            let req = TxnOffsetCommitRequest::decode(&mut buf, version).expect("txn offset commit");
+            let mut r = TxnOffsetCommitResponse::default();
+            r.topics = req
+                .topics
+                .iter()
+                .map(|t| {
+                    let mut topic =
+                        txn_offset_commit_response::TxnOffsetCommitResponseTopic::default();
+                    topic.name = t.name.clone();
+                    topic.partitions = t
+                        .partitions
+                        .iter()
+                        .map(|p| {
+                            let mut part =
+                                txn_offset_commit_response::TxnOffsetCommitResponsePartition::default();
+                            part.partition_index = p.partition_index;
+                            part.error_code = fault.unwrap_or(0);
+                            part
+                        })
+                        .collect();
+                    topic
+                })
+                .collect();
             encode(api_key, version, &header, &r)
         }
         ApiKey::EndTxn => encode(api_key, version, &header, &{
@@ -306,23 +572,272 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         }),
         ApiKey::Produce => {
             let req = ProduceRequest::decode(&mut buf, version).expect("produce request");
-            encode(
-                api_key,
-                version,
-                &header,
-                &produce_response(world, &req, fault),
-            )
+            let resp = produce_response(world, &req, fault);
+            if world.drop_after_persist > 0 {
+                world.drop_after_persist -= 1;
+                return Answer::Closed;
+            }
+            encode(api_key, version, &header, &resp)
+        }
+        ApiKey::Fetch => {
+            let req = FetchRequest::decode(&mut buf, version).expect("fetch request");
+            let scripted = world.fetch_queue.pop_front().unwrap_or_default();
+            let mut part_resps = Vec::new();
+            for (p_idx, err, records) in scripted {
+                let mut part = fetch_response::PartitionData::default();
+                part.partition_index = p_idx;
+                part.error_code = err;
+                part.high_watermark = 1000;
+                part.last_stable_offset = 1000;
+                part.records = records;
+                part_resps.push(part);
+            }
+            let topic_name = req
+                .topics
+                .first()
+                .map(|t| t.topic.clone())
+                .unwrap_or_else(|| TopicName(StrBytes::from_static_str("t")));
+            let mut topic_resp = fetch_response::FetchableTopicResponse::default();
+            topic_resp.topic = topic_name;
+            topic_resp.partitions = part_resps;
+            let mut r = FetchResponse::default();
+            r.error_code = fault.unwrap_or(0);
+            r.session_id = if req.session_epoch >= 0 { 42 } else { 0 };
+            if !topic_resp.partitions.is_empty() {
+                r.responses = vec![topic_resp];
+            }
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::JoinGroup => {
+            let _req = JoinGroupRequest::decode(&mut buf, version).expect("join group");
+            let (err, gen_id, member_id, leader_id) =
+                world.join_queue.pop_front().unwrap_or_else(|| {
+                    (
+                        fault.unwrap_or(0),
+                        1,
+                        "m-1".to_owned(),
+                        "other-leader".to_owned(),
+                    )
+                });
+            let mut r = JoinGroupResponse::default();
+            r.error_code = fault.unwrap_or(err);
+            r.generation_id = gen_id;
+            r.member_id = StrBytes::from_string(member_id);
+            r.leader = StrBytes::from_string(leader_id);
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::SyncGroup => {
+            let _req = SyncGroupRequest::decode(&mut buf, version).expect("sync group");
+            let (err, partitions) = world
+                .sync_queue
+                .pop_front()
+                .unwrap_or_else(|| (fault.unwrap_or(0), Vec::new()));
+            let mut r = SyncGroupResponse::default();
+            r.error_code = fault.unwrap_or(err);
+            if r.error_code == 0 {
+                let mut body = consumer_protocol_assignment::ConsumerProtocolAssignment::default();
+                if !partitions.is_empty() {
+                    let mut tp = consumer_protocol_assignment::TopicPartition::default();
+                    tp.topic = TopicName(StrBytes::from_static_str("t"));
+                    tp.partitions = partitions;
+                    body.assigned_partitions = vec![tp];
+                }
+                let mut blob = BytesMut::new();
+                blob.extend_from_slice(&2i16.to_be_bytes());
+                body.encode(&mut blob, 2).expect("encode assignment");
+                r.assignment = blob.freeze();
+            }
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::Heartbeat => {
+            let _req = HeartbeatRequest::decode(&mut buf, version).expect("heartbeat");
+            let err = world.heartbeat_queue.pop_front().unwrap_or(0);
+            let mut r = HeartbeatResponse::default();
+            r.error_code = fault.unwrap_or(err);
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::LeaveGroup => {
+            let req = LeaveGroupRequest::decode(&mut buf, version).expect("leave group");
+            if version >= 3 {
+                assert!(
+                    !req.members.is_empty() && req.member_id.is_empty(),
+                    "LeaveGroup v{version} must populate members and leave member_id empty"
+                );
+            } else {
+                assert!(
+                    !req.member_id.is_empty() && req.members.is_empty(),
+                    "LeaveGroup v{version} must populate member_id and leave members empty"
+                );
+            }
+            let mut r = LeaveGroupResponse::default();
+            r.error_code = fault.unwrap_or(0);
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::OffsetFetch => {
+            let req = OffsetFetchRequest::decode(&mut buf, version).expect("offset fetch");
+            let mut r = OffsetFetchResponse::default();
+            r.error_code = fault.unwrap_or(0);
+            if r.error_code == 0 {
+                r.topics = req
+                    .topics
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|t| {
+                        let mut topic = offset_fetch_response::OffsetFetchResponseTopic::default();
+                        topic.name = t.name.clone();
+                        topic.partitions = t
+                            .partition_indexes
+                            .iter()
+                            .map(|&p| {
+                                let mut part =
+                                    offset_fetch_response::OffsetFetchResponsePartition::default();
+                                part.partition_index = p;
+                                part.committed_offset =
+                                    world.committed_offsets.get(&p).copied().unwrap_or(-1);
+                                part.error_code = 0;
+                                part
+                            })
+                            .collect();
+                        topic
+                    })
+                    .collect();
+            }
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::OffsetCommit => {
+            let req = OffsetCommitRequest::decode(&mut buf, version).expect("offset commit");
+            let mut r = OffsetCommitResponse::default();
+            r.topics = req
+                .topics
+                .iter()
+                .map(|t| {
+                    let mut topic = offset_commit_response::OffsetCommitResponseTopic::default();
+                    topic.name = t.name.clone();
+                    topic.partitions = t
+                        .partitions
+                        .iter()
+                        .map(|p| {
+                            let code = fault.unwrap_or(0);
+                            if code == 0 {
+                                world
+                                    .committed_offsets
+                                    .insert(p.partition_index, p.committed_offset);
+                            }
+                            let mut part =
+                                offset_commit_response::OffsetCommitResponsePartition::default();
+                            part.partition_index = p.partition_index;
+                            part.error_code = code;
+                            part
+                        })
+                        .collect();
+                    topic
+                })
+                .collect();
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::DeleteTopics => {
+            let req = DeleteTopicsRequest::decode(&mut buf, version).expect("delete topics");
+            let names: Vec<TopicName> = if version >= 6 {
+                assert!(
+                    req.topic_names.is_empty(),
+                    "DeleteTopics v{version} must use topics, not topic_names"
+                );
+                req.topics.iter().filter_map(|t| t.name.clone()).collect()
+            } else {
+                assert!(
+                    req.topics.is_empty(),
+                    "DeleteTopics v{version} must use topic_names, not topics"
+                );
+                req.topic_names.clone()
+            };
+            let mut r = DeleteTopicsResponse::default();
+            r.responses = names
+                .into_iter()
+                .map(|name| {
+                    let mut entry = delete_topics_response::DeletableTopicResult::default();
+                    entry.name = Some(name);
+                    entry.error_code = fault.unwrap_or(0);
+                    entry
+                })
+                .collect();
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::SaslHandshake => {
+            let req = SaslHandshakeRequest::decode(&mut buf, version).expect("sasl handshake");
+            world.sasl_mechanism = Some(req.mechanism.to_string());
+            world.scram_client_first_bare = None;
+            world.scram_server_first = None;
+            let mut r = SaslHandshakeResponse::default();
+            r.error_code = fault.unwrap_or(0);
+            r.mechanisms = vec![
+                StrBytes::from_static_str("PLAIN"),
+                StrBytes::from_static_str("SCRAM-SHA-256"),
+            ];
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::SaslAuthenticate => {
+            let req =
+                SaslAuthenticateRequest::decode(&mut buf, version).expect("sasl authenticate");
+            let mut r = SaslAuthenticateResponse::default();
+            r.error_code = fault.unwrap_or(0);
+            if r.error_code == 0 {
+                match world.sasl_mechanism.as_deref() {
+                    Some("PLAIN") => {
+                        if req.auth_bytes.as_ref() != b"\0alice\0secret" {
+                            r.error_code = 58; // SASL_AUTHENTICATION_FAILED
+                        }
+                    }
+                    Some("SCRAM-SHA-256") => {
+                        let text = std::str::from_utf8(&req.auth_bytes).expect("utf8 scram");
+                        if world.scram_client_first_bare.is_none() {
+                            let bare = text.strip_prefix("n,,").expect("gs2 header");
+                            let client_nonce = bare
+                                .split(',')
+                                .find_map(|p| p.strip_prefix("r="))
+                                .expect("client nonce");
+                            let server_first =
+                                format!("r={client_nonce}simserver,s=c2FsdA==,i=4096");
+                            world.scram_client_first_bare = Some(bare.to_owned());
+                            world.scram_server_first = Some(server_first.clone());
+                            r.auth_bytes = Bytes::from(server_first.into_bytes());
+                        } else {
+                            let bare = world.scram_client_first_bare.take().expect("bare");
+                            let server_first = world.scram_server_first.take().expect("first");
+                            let final_without_proof = text.rsplit_once(",p=").expect("proof").0;
+                            let auth_msg = format!("{bare},{server_first},{final_without_proof}");
+                            let sig = scram_sha256_server_sig(b"secret", b"salt", 4096, &auth_msg);
+                            r.auth_bytes = Bytes::from(format!("v={sig}").into_bytes());
+                        }
+                    }
+                    _ => r.error_code = 58,
+                }
+            }
+            encode(api_key, version, &header, &r)
         }
         ApiKey::ListOffsets => {
-            let mut partition = list_offsets_response::ListOffsetsPartitionResponse::default();
-            partition.partition_index = 0;
-            partition.error_code = fault.unwrap_or(0);
-            partition.offset = 0;
-            let mut topic = list_offsets_response::ListOffsetsTopicResponse::default();
-            topic.name = TopicName(StrBytes::from_static_str("t"));
-            topic.partitions = vec![partition];
+            let req = ListOffsetsRequest::decode(&mut buf, version).expect("list offsets");
             let mut r = ListOffsetsResponse::default();
-            r.topics = vec![topic];
+            r.topics = req
+                .topics
+                .iter()
+                .map(|t| {
+                    let mut topic = list_offsets_response::ListOffsetsTopicResponse::default();
+                    topic.name = t.name.clone();
+                    topic.partitions = t
+                        .partitions
+                        .iter()
+                        .map(|p| {
+                            let mut part =
+                                list_offsets_response::ListOffsetsPartitionResponse::default();
+                            part.partition_index = p.partition_index;
+                            part.error_code = fault.unwrap_or(0);
+                            part.offset = 0;
+                            part
+                        })
+                        .collect();
+                    topic
+                })
+                .collect();
             encode(api_key, version, &header, &r)
         }
         other => panic!("the simulator was not taught {other:?}"),
@@ -360,6 +875,7 @@ fn metadata_response(req: &MetadataRequest, fault: Option<i16>) -> MetadataRespo
     topic.partitions = partitions;
 
     let mut r = MetadataResponse::default();
+    r.controller_id = BrokerId(1);
     r.brokers = vec![broker];
     r.topics = vec![topic];
     r
@@ -381,11 +897,21 @@ fn produce_response(
             .sum::<usize>(),
     );
 
+    if world.omit_produce_partition {
+        world.omit_produce_partition = false;
+        let mut topic_response = produce_response::TopicProduceResponse::default();
+        topic_response.name = TopicName(StrBytes::from_static_str("t"));
+        let mut r = ProduceResponse::default();
+        r.responses = vec![topic_response];
+        return r;
+    }
+
     // **One response entry per partition in the request.** A broker answers
     // every partition it was asked about, and a client that batches depends on
     // that to know which ones landed.
-    let mut partition_responses = Vec::new();
+    let mut topic_responses = Vec::new();
     for topic in &req.topic_data {
+        let mut partition_responses = Vec::new();
         for partition in &topic.partition_data {
             let mut response = produce_response::PartitionProduceResponse::default();
             response.index = partition.index;
@@ -397,39 +923,47 @@ fn produce_response(
                     let set = kafka_protocol::records::RecordBatchDecoder::decode(&mut bytes)
                         .expect("decode produced batch");
                     let base_sequence = set.records.first().map_or(-1, |r| r.sequence);
+                    let count = set.records.len() as i32;
 
-                    // **The sequence check a real broker does.** Without it the
-                    // simulator accepts anything and a pipelined producer that
-                    // gapped or reordered its batches would still pass — which
-                    // is precisely the bug pipelining risks. 45 is
-                    // OUT_OF_ORDER_SEQUENCE_NUMBER, 46 DUPLICATE_SEQUENCE_NUMBER.
+                    // **The sequence check a real broker does**, including the
+                    // 5-batch dedup window and modular 2^31 wraparound.
                     let expected = world.expected_sequence.entry(partition.index).or_insert(0);
-                    if base_sequence < *expected {
+                    let window = world.dedup_window.entry(partition.index).or_default();
+                    if let Some(&(_, _, prev_offset)) = window
+                        .iter()
+                        .find(|&&(b, c, _)| b == base_sequence && c == count)
+                    {
                         response.error_code = 46;
-                    } else if base_sequence > *expected {
-                        response.error_code = 45;
+                        response.base_offset = prev_offset;
+                    } else if base_sequence != *expected {
+                        response.error_code = if base_sequence < *expected { 46 } else { 45 };
                     } else {
-                        *expected += set.records.len() as i32;
+                        *expected = barnabas_core::producer::next_seq(*expected, count);
+                        let assigned_offset = world.next_offset;
+                        world.next_offset += set.records.len() as i64;
+                        if window.len() == 5 {
+                            window.pop_front();
+                        }
+                        window.push_back((base_sequence, count, assigned_offset));
                         world.journal.produced.push((
                             partition.index,
                             base_sequence,
                             set.records.len(),
                         ));
-                        response.base_offset = world.next_offset;
-                        world.next_offset += set.records.len() as i64;
+                        response.base_offset = assigned_offset;
                     }
                 }
             }
             partition_responses.push(response);
         }
+        let mut topic_response = produce_response::TopicProduceResponse::default();
+        topic_response.name = topic.name.clone();
+        topic_response.partition_responses = partition_responses;
+        topic_responses.push(topic_response);
     }
 
-    let mut topic_response = produce_response::TopicProduceResponse::default();
-    topic_response.name = TopicName(StrBytes::from_static_str("t"));
-    topic_response.partition_responses = partition_responses;
-
     let mut r = ProduceResponse::default();
-    r.responses = vec![topic_response];
+    r.responses = topic_responses;
     r
 }
 
@@ -463,4 +997,57 @@ fn encode<R: Encodable>(
 /// nothing to wait on and a plain block-on suffices.
 pub fn drive<F: std::future::Future>(fut: F) -> F::Output {
     futures_lite::future::block_on(fut)
+}
+
+fn scram_sha256_server_sig(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    auth_msg: &str,
+) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac key");
+        mac.update(data);
+        mac.finalize().into_bytes().to_vec()
+    }
+
+    let mut block = salt.to_vec();
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut prev = hmac_sha256(password, &block);
+    let mut salted = prev.clone();
+    for _ in 1..iterations {
+        prev = hmac_sha256(password, &prev);
+        for (a, b) in salted.iter_mut().zip(prev.iter()) {
+            *a ^= b;
+        }
+    }
+    let server_key = hmac_sha256(&salted, b"Server Key");
+    let sig = hmac_sha256(&server_key, auth_msg.as_bytes());
+
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in sig.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }

@@ -225,12 +225,19 @@ impl RecordRef<'_> {
     }
 }
 
-/// An assign-only consumer over any number of partitions.
+/// An assign-only or group consumer over any number of partitions.
 ///
-/// Assignment is the caller's: no group protocol, no rebalance, no offset
-/// commit. Where the positions live is also the caller's problem, which is what
-/// makes this usable from a system that checkpoints offsets itself.
-pub struct Consumer<T: Transport> {
+/// Parameterized by `L` (`RebalanceListener`, default `dyn RebalanceListener`)
+/// and `A` (`Assignor`, default `dyn Assignor`) so `Send` bindings such as
+/// `barnabas-tokio` can instantiate
+/// `Consumer<Tokio, dyn RebalanceListener + Send, dyn Assignor + Send>` while
+/// thread-per-core bindings keep `!Send` listeners/assignors with zero `Send`
+/// bounds in `barnabas-client`.
+pub struct Consumer<
+    T: Transport,
+    L: ?Sized + RebalanceListener = dyn RebalanceListener,
+    A: ?Sized + barnabas_core::group::Assignor = dyn barnabas_core::group::Assignor,
+> {
     cluster: Cluster<T>,
     /// `(topic, partition)` → the offset the next fetch asks for.
     positions: BTreeMap<(String, i32), i64>,
@@ -259,7 +266,7 @@ pub struct Consumer<T: Transport> {
     prefetch: bool,
     /// The group this consumer belongs to, if it subscribed rather than
     /// assigned. See [`Self::subscribe`].
-    group: Option<crate::group::ClassicProtocol>,
+    group: Option<crate::group::ClassicProtocol<A>>,
     /// Where to start a partition the group has no committed offset for.
     reset: i64,
     /// Commit positions periodically without being asked.
@@ -267,7 +274,7 @@ pub struct Consumer<T: Transport> {
     /// When the last automatic commit happened.
     last_auto_commit: Option<std::time::Instant>,
     /// Told when partitions arrive and before they are taken away.
-    listener: Option<Box<dyn RebalanceListener>>,
+    listener: Option<Box<L>>,
     /// `(session, rebalance)`, applied when a group is joined.
     group_timeouts: Option<(Duration, Duration)>,
     /// Partitions held but not fetched. Separate from `positions` because a
@@ -293,10 +300,12 @@ struct Outstanding {
     generation: u64,
 }
 
-impl<T: Transport> Consumer<T> {
+impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::group::Assignor>
+    Consumer<T, L, A>
+{
     /// A staged builder, which is the guided way in — see
     /// [`builder`](crate::builder).
-    pub fn builder(transport: T) -> crate::builder::ConsumerBuilder<T> {
+    pub fn builder(transport: T) -> crate::builder::ConsumerBuilder<T, L, A> {
         crate::builder::ConsumerBuilder::new(transport)
     }
 
@@ -395,13 +404,16 @@ impl<T: Transport> Consumer<T> {
         // Up front so a missing topic fails here rather than as a fetch loop
         // that never returns anything.
         self.cluster.refresh_metadata(topic).await?;
-        self.positions.insert((topic.to_owned(), partition), offset);
 
-        if offset == EARLIEST || offset == LATEST {
-            let resolved = self.list_offset(topic, partition, offset).await?;
-            self.positions
-                .insert((topic.to_owned(), partition), resolved);
-        }
+        // Resolve sentinels BEFORE inserting into `positions` so a failed or
+        // cancelled `ListOffsets` never leaves `EARLIEST`/`LATEST` stored.
+        let resolved = if offset == EARLIEST || offset == LATEST {
+            self.list_offset(topic, partition, offset).await?
+        } else {
+            offset
+        };
+        self.positions
+            .insert((topic.to_owned(), partition), resolved);
         // A new assignment changes the set the broker remembers.
         for session in self.sessions.values_mut() {
             session.reset();
@@ -439,7 +451,7 @@ impl<T: Transport> Consumer<T> {
         &mut self,
         group_id: &str,
         topics: Vec<String>,
-        assignor: Box<dyn barnabas_core::group::Assignor>,
+        assignor: Box<A>,
         reset: i64,
     ) -> Result<()> {
         self.discard_outstanding().await;
@@ -447,7 +459,7 @@ impl<T: Transport> Consumer<T> {
         self.paused.clear();
         self.reset = reset;
         let mut protocol =
-            crate::group::ClassicProtocol::new(group_id.to_owned(), topics, assignor);
+            crate::group::ClassicProtocol::with_assignor(group_id.to_owned(), topics, assignor);
         if let Some((session, rebalance)) = self.group_timeouts {
             protocol.set_session_timeout(i32::try_from(session.as_millis()).unwrap_or(i32::MAX));
             protocol
@@ -479,7 +491,7 @@ impl<T: Transport> Consumer<T> {
     ///
     /// The Kafka equivalent of `ConsumerRebalanceListener`. See
     /// [`RebalanceListener`] for why these are synchronous.
-    pub fn set_rebalance_listener(&mut self, listener: Box<dyn RebalanceListener>) {
+    pub fn set_rebalance_listener(&mut self, listener: Box<L>) {
         self.listener = Some(listener);
     }
 
@@ -521,7 +533,11 @@ impl<T: Transport> Consumer<T> {
         if self.group.is_none() {
             return Ok(false);
         }
-        self.advance_group().await
+        let changed = self.advance_group().await?;
+        if changed {
+            self.discard_outstanding().await;
+        }
+        Ok(changed)
     }
 
     /// Leave the group, giving up every partition.
@@ -743,46 +759,79 @@ impl<T: Transport> Consumer<T> {
 
         let mut changed = false;
         for _ in 0..MAX_STEPS {
-            let Some(mut group) = self.group.take() else {
-                return Ok(changed);
+            // Borrow `self.group` in place (never `.take()` across `.await`) so
+            // an error or future cancellation cannot permanently drop group
+            // membership state.
+            let outcome = {
+                let Some(group) = self.group.as_mut() else {
+                    return Ok(changed);
+                };
+                crate::group::GroupProtocol::advance(group, &mut self.cluster).await?
             };
-            let outcome = crate::group::GroupProtocol::advance(&mut group, &mut self.cluster).await;
 
-            let settled = match &outcome {
-                Ok(crate::group::Membership::Assigned(partitions)) => {
-                    let wanted: BTreeMap<(String, i32), ()> = partitions
+            let settled = match outcome {
+                crate::group::Membership::Assigned(partitions) => {
+                    let wanted: BTreeSet<(String, i32)> = partitions
                         .iter()
-                        .map(|tp| ((tp.topic.clone(), tp.partition), ()))
+                        .map(|tp| (tp.topic.clone(), tp.partition))
                         .collect();
-                    let same = wanted.len() == self.positions.len()
-                        && wanted.keys().all(|k| self.positions.contains_key(k));
-                    if !same {
-                        let committed = crate::group::GroupProtocol::committed(
-                            &mut group,
-                            &mut self.cluster,
-                            partitions,
-                        )
-                        .await?;
-                        self.positions.clear();
-                        for tp in partitions {
+
+                    // Differential update: preserve live uncommitted offsets of
+                    // retained cooperative partitions while dropping anything
+                    // no longer assigned and resolving offsets only for newly
+                    // added partitions.
+                    let before_len = self.positions.len();
+                    self.positions.retain(|k, _| wanted.contains(k));
+                    self.paused.retain(|k| wanted.contains(k));
+                    let removed = self.positions.len() != before_len;
+
+                    let added: Vec<barnabas_core::group::TopicPartition> = partitions
+                        .iter()
+                        .filter(|tp| {
+                            !self
+                                .positions
+                                .contains_key(&(tp.topic.clone(), tp.partition))
+                        })
+                        .cloned()
+                        .collect();
+
+                    if !added.is_empty() {
+                        let committed = {
+                            let Some(group) = self.group.as_mut() else {
+                                return Ok(changed);
+                            };
+                            crate::group::GroupProtocol::committed(group, &mut self.cluster, &added)
+                                .await?
+                        };
+                        let mut resolved = Vec::with_capacity(added.len());
+                        for tp in &added {
                             let start = committed.get(tp).copied().unwrap_or(self.reset);
-                            self.positions
-                                .insert((tp.topic.clone(), tp.partition), start);
+                            let offset = if start == EARLIEST || start == LATEST {
+                                self.list_offset(&tp.topic, tp.partition, start).await?
+                            } else {
+                                start
+                            };
+                            resolved.push(((tp.topic.clone(), tp.partition), offset));
+                        }
+                        for (key, offset) in resolved {
+                            self.positions.insert(key, offset);
                         }
                         if let Some(listener) = self.listener.as_mut() {
-                            listener.on_assigned(partitions);
+                            listener.on_assigned(&added);
                         }
+                        changed = true;
+                    } else if removed {
                         changed = true;
                     }
                     true
                 }
-                Ok(crate::group::Membership::Revoked(lost)) => {
+                crate::group::Membership::Revoked(lost) => {
                     // Only what was actually lost: the eager protocol reports
                     // everything, the cooperative one only what moved.
                     if let Some(listener) = self.listener.as_mut() {
-                        listener.on_revoked(lost);
+                        listener.on_revoked(&lost);
                     }
-                    for tp in lost {
+                    for tp in &lost {
                         self.positions.remove(&(tp.topic.clone(), tp.partition));
                         // **A pause does not survive losing the partition.**
                         // Another member is about to read it, and if this one
@@ -793,11 +842,9 @@ impl<T: Transport> Consumer<T> {
                     changed |= !lost.is_empty();
                     false
                 }
-                Ok(crate::group::Membership::InProgress) | Err(_) => false,
+                crate::group::Membership::InProgress => false,
             };
 
-            self.group = Some(group);
-            outcome?;
             if settled {
                 break;
             }
@@ -807,16 +854,6 @@ impl<T: Transport> Consumer<T> {
             self.generation += 1;
             for session in self.sessions.values_mut() {
                 session.reset();
-            }
-            let unresolved: Vec<(String, i32, i64)> = self
-                .positions
-                .iter()
-                .filter(|(_, offset)| **offset == EARLIEST || **offset == LATEST)
-                .map(|((topic, partition), offset)| (topic.clone(), *partition, *offset))
-                .collect();
-            for (topic, partition, offset) in unresolved {
-                let resolved = self.list_offset(&topic, partition, offset).await?;
-                self.positions.insert((topic, partition), resolved);
             }
         }
         Ok(changed)
@@ -1325,26 +1362,30 @@ impl<T: Transport> Consumer<T> {
             })
             .collect();
 
-        let mut sent: Vec<(String, Vec<(String, i32)>)> = Vec::with_capacity(planned.len());
-        let mut failure = None;
+        // Record each broker into `self.outstanding` immediately after its send
+        // succeeds so future cancellation or a mid-loop send error never leaves
+        // an in-flight fetch untracked on a pooled connection.
         for (addr, partitions, req) in planned {
             match self.cluster.send_at(ApiKey::Fetch, 12, &addr, &req).await {
-                Ok(()) => sent.push((addr, partitions)),
+                Ok(()) => {
+                    let out = self.outstanding.get_or_insert_with(|| Outstanding {
+                        groups: Vec::new(),
+                        generation: self.generation,
+                    });
+                    out.groups.push((addr, partitions));
+                }
                 Err(e) => {
-                    failure = Some(e);
-                    break;
+                    self.sessions.entry(addr).or_default().reset();
+                    // Force the next `poll` to discard any partial outstanding
+                    // group and re-issue a complete fetch across all brokers.
+                    if self.outstanding.is_some() {
+                        self.generation += 1;
+                    }
+                    return Err(e);
                 }
             }
         }
-
-        if sent.is_empty() {
-            return failure.map_or(Ok(()), Err);
-        }
-        self.outstanding = Some(Outstanding {
-            groups: sent,
-            generation: self.generation,
-        });
-        failure.map_or(Ok(()), Err)
+        Ok(())
     }
 
     /// Put the next round's fetch in flight, if prefetch is on.
@@ -1388,11 +1429,15 @@ impl<T: Transport> Consumer<T> {
     /// where two are busy sends two.
     fn fetch_request(&self, addr: &str, partitions: &[(String, i32)]) -> FetchRequest {
         let session = self.sessions.get(addr);
-        let incremental = self.incremental && session.is_some_and(|s| s.id != 0);
+        // Only reuse an incremental session if it does not hold departed
+        // partitions that are no longer routed to `addr` (otherwise the broker
+        // would keep trying to fetch partitions that moved away).
+        let session_valid = self.incremental
+            && session.is_some_and(|s| s.id != 0 && s.known.keys().all(|k| partitions.contains(k)));
 
         let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
         for (topic, partition) in partitions {
-            if incremental {
+            if session_valid {
                 let known = session
                     .and_then(|s| s.known.get(&(topic.clone(), *partition)))
                     .copied();
@@ -1438,8 +1483,13 @@ impl<T: Transport> Consumer<T> {
         req.isolation_level = self.isolation.as_i8();
         req.topics = topics;
         if self.incremental {
-            req.session_id = session.map_or(0, |s| s.id);
-            req.session_epoch = session.map_or(0, |s| s.epoch);
+            if session_valid {
+                req.session_id = session.map_or(0, |s| s.id);
+                req.session_epoch = session.map_or(0, |s| s.epoch);
+            } else {
+                req.session_id = 0;
+                req.session_epoch = 0;
+            }
         } else {
             // -1 is FINAL_EPOCH: "no session, do not make one".
             req.session_epoch = -1;
@@ -1472,7 +1522,7 @@ fn decode_records(mut bytes: Bytes) -> Result<Vec<Record>> {
                 "record batch declares a negative length: {batch_length}"
             ))));
         };
-        if bytes.len() < HEADER + batch_length {
+        if bytes.len() - HEADER < batch_length {
             // Truncated by the broker's byte limit. Stop here; the next fetch
             // starts from the offset this one reached.
             break;
@@ -1488,7 +1538,9 @@ fn decode_records(mut bytes: Bytes) -> Result<Vec<Record>> {
     Ok(all)
 }
 
-impl<T: Transport> Consumer<T> {
+impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::group::Assignor>
+    Consumer<T, L, A>
+{
     /// Fetch every assigned partition, **one request per broker**.
     ///
     /// Records come back grouped in the batches the broker sent, because that
@@ -1557,88 +1609,127 @@ impl<T: Transport> Consumer<T> {
             .await;
 
         let mut out = Vec::new();
-        for ((addr, partitions), response) in groups.into_iter().zip(responses) {
-            let resp = response?;
-            if matches!(
-                resp.error_code,
-                FETCH_SESSION_ID_NOT_FOUND | INVALID_FETCH_SESSION_EPOCH
-            ) {
-                self.sessions.entry(addr.clone()).or_default().reset();
-                continue;
-            }
-            check("Fetch", resp.error_code)?;
+        // Stage position updates and commit them ONLY if the entire poll
+        // succeeds, so a partial decode/CRC/broker error never advances
+        // positions for records that were never returned to the caller.
+        let mut next_positions: Vec<((String, i32), i64)> = Vec::new();
 
-            if self.incremental {
-                let session = self.sessions.entry(addr.clone()).or_default();
-                session.id = resp.session_id;
-                session.epoch = session.epoch.wrapping_add(1).max(1);
-                for (topic, partition) in &partitions {
-                    if let Some(offset) = self.positions.get(&(topic.clone(), *partition)) {
-                        session.known.insert((topic.clone(), *partition), *offset);
+        let decode_result: Result<()> = (|| {
+            for ((addr, partitions), response) in groups.into_iter().zip(responses) {
+                let resp = response?;
+                if matches!(
+                    resp.error_code,
+                    FETCH_SESSION_ID_NOT_FOUND | INVALID_FETCH_SESSION_EPOCH
+                ) {
+                    self.sessions.entry(addr.clone()).or_default().reset();
+                    continue;
+                }
+                check("Fetch", resp.error_code)?;
+
+                if self.incremental {
+                    let session = self.sessions.entry(addr.clone()).or_default();
+                    if resp.session_id == 0 {
+                        session.reset();
+                    } else {
+                        session.id = resp.session_id;
+                        session.epoch = session.epoch.wrapping_add(1).max(1);
+                        session.known.clear();
+                        for (topic, partition) in &partitions {
+                            if let Some(offset) = self.positions.get(&(topic.clone(), *partition)) {
+                                session.known.insert((topic.clone(), *partition), *offset);
+                            }
+                        }
                     }
                 }
-            }
 
-            for topic_response in &resp.responses {
-                let topic = topic_response.topic.0.to_string();
-                for part in &topic_response.partitions {
-                    check("Fetch partition", part.error_code)?;
-                    let key = (topic.clone(), part.partition_index);
-                    let Some(fetch_offset) = self.positions.get(&key).copied() else {
-                        continue;
-                    };
-                    let Some(bytes) = part.records.clone().filter(|b| !b.is_empty()) else {
-                        continue;
-                    };
+                for topic_response in &resp.responses {
+                    let topic = topic_response.topic.0.to_string();
+                    for part in &topic_response.partitions {
+                        let code = ErrorCode(part.error_code);
+                        if !code.is_ok() {
+                            if code.disposition() == Disposition::RefreshMetadata {
+                                // Leadership moved or epoch fenced: refresh on
+                                // next poll without aborting healthy siblings.
+                                self.cluster.invalidate(&topic, part.partition_index);
+                                self.sessions.entry(addr.clone()).or_default().reset();
+                                continue;
+                            }
+                            check("Fetch partition", part.error_code)?;
+                        }
+                        let key = (topic.clone(), part.partition_index);
+                        let Some(fetch_offset) = self.positions.get(&key).copied() else {
+                            continue;
+                        };
+                        let Some(bytes) = part.records.clone().filter(|b| !b.is_empty()) else {
+                            continue;
+                        };
 
-                    let Some(decoded) = barnabas_core::records::decode_lean(&bytes)? else {
-                        // Only a pre-magic-2 batch reaches this now: compression
-                        // and headers are both handled. Kept because a broker
-                        // holding very old data can still serve it, and being
-                        // wrong here means bad records rather than an error.
-                        let records = decode_records(bytes)?;
+                        let Some(decoded) = barnabas_core::records::decode_lean(&bytes)? else {
+                            // Only a pre-magic-2 batch reaches this now:
+                            // compression and headers are both handled. Kept
+                            // because a broker holding very old data can still
+                            // serve it, and being wrong here means bad records
+                            // rather than an error.
+                            let records = decode_records(bytes)?;
+                            let aborted = aborted_of(part);
+                            let Fetched {
+                                records,
+                                next_offset,
+                            } = consumer::filter(
+                                records,
+                                &aborted,
+                                part.last_stable_offset,
+                                self.isolation,
+                                fetch_offset,
+                            );
+                            next_positions.push((key, next_offset));
+                            if !records.is_empty() {
+                                out.push(ConsumerRecords {
+                                    topic: topic.clone(),
+                                    partition: part.partition_index,
+                                    batches: Vec::new(),
+                                    fallback: records,
+                                });
+                            }
+                            continue;
+                        };
+
                         let aborted = aborted_of(part);
-                        let Fetched {
-                            records,
-                            next_offset,
-                        } = consumer::filter(
-                            records,
+                        let (batches, next_offset) = barnabas_core::records::filter_batches(
+                            decoded,
                             &aborted,
                             part.last_stable_offset,
                             self.isolation,
                             fetch_offset,
                         );
-                        self.positions.insert(key, next_offset);
-                        if !records.is_empty() {
+                        next_positions.push((key, next_offset));
+                        if !batches.is_empty() {
                             out.push(ConsumerRecords {
                                 topic: topic.clone(),
                                 partition: part.partition_index,
-                                batches: Vec::new(),
-                                fallback: records,
+                                batches,
+                                fallback: Vec::new(),
                             });
                         }
-                        continue;
-                    };
-
-                    let aborted = aborted_of(part);
-                    let (batches, next_offset) = barnabas_core::records::filter_batches(
-                        decoded,
-                        &aborted,
-                        part.last_stable_offset,
-                        self.isolation,
-                        fetch_offset,
-                    );
-                    self.positions.insert(key, next_offset);
-                    if !batches.is_empty() {
-                        out.push(ConsumerRecords {
-                            topic: topic.clone(),
-                            partition: part.partition_index,
-                            batches,
-                            fallback: Vec::new(),
-                        });
                     }
                 }
             }
+            Ok(())
+        })();
+
+        if let Err(e) = decode_result {
+            // Reset all fetch sessions touched by this failed poll so client
+            // and broker session state stay synchronized on retry.
+            for addr in &addrs {
+                if let Some(session) = self.sessions.get_mut(addr) {
+                    session.reset();
+                }
+            }
+            return Err(e);
+        }
+
+        for (key, next_offset) in next_positions {
+            self.positions.insert(key, next_offset);
         }
 
         self.start_prefetch().await;

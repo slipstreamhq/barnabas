@@ -1,0 +1,297 @@
+//! The README's examples, compiled — **on tokio**.
+//!
+//! Documentation that does not build is worse than none: it is confidently
+//! wrong. Mirroring `barnabas-glommio/tests/readme_examples.rs` also verifies
+//! that every public type and re-export used by callers has full parity on
+//! `barnabas-tokio`.
+//!
+//! **Functions, not tests.** They need a broker to run, and an `#[ignore]`d
+//! test still runs under `--ignored`, which the full suite uses — so these are
+//! never-called functions instead. The compiler checks them; nothing executes
+//! them.
+
+use barnabas_tokio::{
+    Consumer, Credentials, IsolationLevel, Producer, ProducerRecord, Tokio, EARLIEST,
+};
+use bytes::Bytes;
+
+fn brokers() -> Vec<String> {
+    vec!["localhost:9092".to_owned()]
+}
+
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_consume() {
+    let mut consumer = Consumer::new(Tokio, &brokers(), "my-app", IsolationLevel::ReadCommitted)
+        .await
+        .expect("consumer");
+
+    for partition in 0..8 {
+        consumer
+            .assign("events", partition, EARLIEST)
+            .await
+            .expect("assign");
+    }
+
+    for group in consumer.poll().await.expect("fetch") {
+        for record in group.iter() {
+            let value = record.value();
+            println!(
+                "{}-{} @{}: {:?}",
+                group.topic,
+                group.partition,
+                record.offset(),
+                value
+            );
+        }
+    }
+
+    consumer.seek_to("events", 3, 42);
+}
+
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_produce_and_transactions() {
+    let mut producer = Producer::idempotent(Tokio, &brokers(), "my-app")
+        .await
+        .expect("producer");
+
+    let records = vec![
+        ProducerRecord::new(Some(Bytes::from("user-1")), Some(Bytes::from("hello"))),
+        ProducerRecord::new(Some(Bytes::from("user-2")), Some(Bytes::from("world"))),
+    ];
+    producer.send_keyed("events", &records).await.expect("send");
+
+    // Pipelined: enqueue encodes and sends nothing, flush collects.
+    for _ in 0..3 {
+        producer
+            .enqueue("events", 0, &records)
+            .await
+            .expect("enqueue");
+    }
+    let _written = producer.flush().await.expect("flush");
+
+    let mut txn = Producer::transactional(Tokio, &brokers(), "my-app", "my-app-sink-0")
+        .await
+        .expect("transactional producer");
+    txn.begin_transaction().expect("begin");
+    txn.send_keyed("events", &records).await.expect("send");
+    txn.commit_transaction().await.expect("commit");
+}
+
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_sasl() {
+    let mut cluster = barnabas_tokio::Cluster::connect(Tokio, &brokers(), "my-app")
+        .await
+        .expect("cluster");
+    cluster.set_credentials(Credentials::scram_sha256("user", "pass"));
+}
+
+/// The staged builder, which is the guided way in.
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_builder() {
+    use barnabas_tokio::StartOffset;
+    use std::time::Duration;
+
+    let _consumer = Consumer::builder(Tokio)
+        .bootstrap(["localhost:9092"])
+        .client_id("my-app")
+        .assign_all("events", StartOffset::Earliest)
+        .assign_range("shard", 0..4, StartOffset::Latest)
+        .assign("late-events", 0, StartOffset::At(1_234))
+        .max_wait(Duration::from_millis(100))
+        .build()
+        .await
+        .expect("consumer");
+
+    let _producer = Producer::builder(Tokio)
+        .bootstrap(["localhost:9092"])
+        .client_id("my-app")
+        .transactional_id("my-app-sink-0")
+        .compression(barnabas_tokio::CompressionCodec::Snappy)
+        .max_in_flight(5)
+        .build()
+        .await
+        .expect("producer");
+}
+
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_groups() {
+    let mut consumer = Consumer::new(Tokio, &brokers(), "my-app", IsolationLevel::ReadCommitted)
+        .await
+        .expect("consumer");
+    consumer
+        .subscribe(
+            "my-group",
+            vec!["events".into()],
+            Box::new(barnabas_core::group::CooperativeStickyAssignor),
+            EARLIEST,
+        )
+        .await
+        .expect("subscribe");
+    consumer.set_auto_commit(Some(std::time::Duration::from_secs(5)));
+    consumer.set_group_timeouts(
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(60),
+    );
+
+    for batch in consumer.poll().await.expect("poll") {
+        for record in batch.iter() {
+            let _ = record.value();
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_exactly_once_with_a_group() {
+    let mut consumer = Consumer::new(Tokio, &brokers(), "my-app", IsolationLevel::ReadCommitted)
+        .await
+        .expect("consumer");
+    let mut producer = Producer::transactional(Tokio, &brokers(), "my-app", "my-app-sink-0")
+        .await
+        .expect("producer");
+    let transformed = vec![ProducerRecord::new(None, Some(Bytes::from("out")))];
+
+    let _records = consumer.poll().await.expect("poll");
+    producer.begin_transaction().expect("begin");
+    producer
+        .send_keyed("output", &transformed)
+        .await
+        .expect("send");
+
+    let metadata: barnabas_tokio::GroupMetadata = consumer.group_metadata().unwrap();
+    producer
+        .send_offsets_to_transaction(&consumer.positions(), &metadata)
+        .await
+        .expect("offsets");
+    producer.commit_transaction().await.expect("commit");
+}
+
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_accumulator() {
+    let mut producer = Producer::idempotent(Tokio, &brokers(), "my-app")
+        .await
+        .expect("producer");
+    producer.set_linger(std::time::Duration::from_millis(5));
+    producer.set_batch_size(32 * 1024);
+
+    for i in 0..10 {
+        producer
+            .produce(
+                "events",
+                ProducerRecord::new(None, Some(Bytes::from(format!("{i}")))),
+            )
+            .await
+            .expect("produce");
+    }
+    producer.flush().await.expect("flush");
+
+    if let Some(_deadline) = producer.linger_deadline() {
+        producer.tick().await.expect("tick");
+    }
+}
+
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_pausing_and_offsets() {
+    use barnabas_core::group::TopicPartition;
+
+    let mut consumer = Consumer::new(Tokio, &brokers(), "my-app", IsolationLevel::ReadCommitted)
+        .await
+        .expect("consumer");
+    let partitions = vec![TopicPartition::new("events", 0)];
+    let when = 0i64;
+
+    let hot = [
+        TopicPartition::new("events", 3),
+        TopicPartition::new("events", 4),
+    ];
+    consumer.pause(&hot);
+    consumer.resume(&hot);
+
+    let _ends = consumer.end_offsets(&partitions).await.expect("end");
+    let _start = consumer
+        .beginning_offsets(&partitions)
+        .await
+        .expect("beginning");
+    let _at = consumer
+        .offsets_for_times(&[(TopicPartition::new("events", 0), when)])
+        .await
+        .expect("times");
+    let _lag = consumer.lag().await.expect("lag");
+    let _done = consumer.committed(&partitions).await.expect("committed");
+}
+
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_admin() {
+    use barnabas_core::group::TopicPartition;
+    use barnabas_tokio::{Admin, BrokerInfo, NewTopic};
+
+    let mut admin = Admin::connect(Tokio, &brokers(), "my-tool")
+        .await
+        .expect("admin");
+
+    admin
+        .create_topics(&[NewTopic::new("events", 8, 3).with_config("retention.ms", "604800000")])
+        .await
+        .expect("create");
+    admin.create_partitions("events", 16).await.expect("expand");
+    let _brokers: Vec<BrokerInfo> = admin.describe_cluster().await.expect("cluster");
+    let _config = admin.describe_topic_config("events").await.expect("config");
+    admin
+        .delete_records(&[(TopicPartition::new("events", 0), 1_000)])
+        .await
+        .expect("trim");
+    admin
+        .delete_topics(&["events".to_owned()])
+        .await
+        .expect("delete");
+}
+
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_topic_expansion() {
+    let mut consumer = Consumer::new(Tokio, &brokers(), "my-app", IsolationLevel::ReadCommitted)
+        .await
+        .expect("consumer");
+    consumer.set_metadata_max_age(std::time::Duration::from_secs(60));
+
+    for (topic, before, after) in consumer.take_expansions() {
+        eprintln!("{topic} grew from {before} to {after}");
+    }
+}
+
+#[cfg(feature = "tls")]
+#[allow(dead_code)]
+#[tokio::main]
+async fn readme_tls() {
+    use barnabas_tokio::tls::{
+        RootCertStore, TlsAdmin, TlsCluster, TlsConsumer, TlsProducer, TokioTls,
+    };
+
+    let tls = TokioTls::new();
+    let _custom = TokioTls::with_roots(RootCertStore::empty());
+    let _cluster = TlsCluster::connect(tls.clone(), &brokers(), "my-app")
+        .await
+        .expect("tls cluster");
+    let _consumer = TlsConsumer::new(
+        tls.clone(),
+        &brokers(),
+        "my-app",
+        IsolationLevel::ReadCommitted,
+    )
+    .await
+    .expect("tls consumer");
+    let _producer = TlsProducer::idempotent(tls.clone(), &brokers(), "my-app")
+        .await
+        .expect("tls producer");
+    let _admin = TlsAdmin::connect(tls, &brokers(), "my-app")
+        .await
+        .expect("tls admin");
+}

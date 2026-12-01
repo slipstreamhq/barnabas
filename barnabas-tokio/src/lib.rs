@@ -29,14 +29,21 @@ use tokio::net::TcpStream;
 #[cfg(feature = "tls")]
 pub mod tls;
 
+pub use barnabas_client::producer::CompressionCodec;
 pub use barnabas_client::{
-    ConsumerRecords, Error, ProducerRecord, RebalanceListener, RecordRef, Result, EARLIEST, LATEST,
+    BrokerInfo, ConsumerRecords, Error, GroupMetadata, NewTopic, ProducerRecord, RebalanceListener,
+    RecordRef, Result, EARLIEST, LATEST,
 };
 /// SASL works on either runtime — it is the client's business, not the
 /// socket's — so the bindings re-export it too. Without this a caller had to
 /// depend on `barnabas-client` directly just to name a password.
 pub use barnabas_client::{Credentials, SaslMechanism, StartOffset};
 pub use barnabas_core::{Disposition, ErrorCode, IsolationLevel, Partitioner};
+
+/// Idle time before the first TCP keepalive probe is sent.
+const KEEPALIVE_TIME: Duration = Duration::from_secs(60);
+/// Interval between subsequent TCP keepalive probes.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The runtime selector. Never instantiated — it exists to name a choice.
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +63,12 @@ impl barnabas_client::Transport for Tokio {
         // request at one payload size, and 24 requests/s where neighbouring
         // sizes managed 20 000.
         stream.set_nodelay(true)?;
+        // **SO_KEEPALIVE.** Detect silently dead broker connections (e.g.,
+        // half-open links behind a NAT or firewall).
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(KEEPALIVE_TIME)
+            .with_interval(KEEPALIVE_INTERVAL);
+        socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive)?;
         Ok(stream)
     }
 
@@ -64,11 +77,9 @@ impl barnabas_client::Transport for Tokio {
     }
 
     async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
-        stream.write_all(buf).await?;
-        // Kafka framing is length-prefixed, so a half-written request is a
-        // protocol error rather than a slow one — flush rather than let the
-        // buffer decide when the broker sees it.
-        stream.flush().await
+        // Plain `tokio::net::TcpStream` has no userspace write buffer, so
+        // `flush()` is a no-op.
+        stream.write_all(buf).await
     }
 
     async fn sleep(dur: Duration) {
@@ -79,8 +90,143 @@ impl barnabas_client::Transport for Tokio {
 /// A cluster handle on tokio.
 pub type Cluster = barnabas_client::Cluster<Tokio>;
 
-/// An assign-only consumer on tokio.
-pub type Consumer = barnabas_client::Consumer<Tokio>;
+/// An assign-only or group consumer on tokio (`Send`).
+pub type Consumer = barnabas_client::Consumer<
+    Tokio,
+    dyn RebalanceListener + Send,
+    dyn barnabas_core::group::Assignor + Send,
+>;
 
 /// An idempotent, optionally transactional producer on tokio.
 pub type Producer = barnabas_client::Producer<Tokio>;
+
+/// The admin client on tokio. See [`barnabas_client::admin`].
+pub type Admin = barnabas_client::Admin<Tokio>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use barnabas_client::Transport as _;
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn sleep_repoll_does_not_leak_wakers() {
+        let w1 = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker1 = Waker::from(Arc::clone(&w1));
+        let mut cx1 = Context::from_waker(&waker1);
+
+        let mut sleep = Box::pin(Tokio::sleep(Duration::from_secs(60)));
+        for _ in 0..200 {
+            assert_eq!(Pin::as_mut(&mut sleep).poll(&mut cx1), Poll::Pending);
+        }
+        assert_eq!(Arc::strong_count(&w1), 3);
+
+        let w2 = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker2 = Waker::from(Arc::clone(&w2));
+        let mut cx2 = Context::from_waker(&waker2);
+        for _ in 0..50 {
+            assert_eq!(Pin::as_mut(&mut sleep).poll(&mut cx2), Poll::Pending);
+        }
+        assert_eq!(Arc::strong_count(&w1), 2);
+        assert_eq!(Arc::strong_count(&w2), 3);
+
+        drop(sleep);
+        assert_eq!(Arc::strong_count(&w1), 2);
+        assert_eq!(Arc::strong_count(&w2), 2);
+        assert_eq!(w1.0.load(Ordering::Relaxed), 0);
+        assert_eq!(w2.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn sleep_zero_and_short_durations_behave() {
+        Tokio::sleep(Duration::ZERO).await;
+        Tokio::sleep(Duration::from_millis(5)).await;
+    }
+
+    #[tokio::test]
+    async fn connect_preserves_connection_refused_error_kind() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+
+        let err = Tokio
+            .connect(&closed_addr.to_string())
+            .await
+            .expect_err("connect to closed port must fail");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn connect_sets_nodelay_keepalive_and_round_trips() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).await.expect("read_exact");
+            stream.write_all(&buf).await.expect("write_all");
+        });
+
+        let mut client = Tokio.connect(&addr.to_string()).await.expect("connect");
+        assert!(client.nodelay().expect("nodelay"), "TCP_NODELAY must be on");
+        assert!(
+            socket2::SockRef::from(&client)
+                .keepalive()
+                .expect("keepalive"),
+            "SO_KEEPALIVE must be on"
+        );
+
+        Tokio::write_all(&mut client, b"hello")
+            .await
+            .expect("write_all");
+        let mut reply = [0u8; 5];
+        let mut got = 0;
+        while got < reply.len() {
+            let n = Tokio::read(&mut client, &mut reply[got..])
+                .await
+                .expect("read");
+            assert!(n > 0, "unexpected EOF");
+            got += n;
+        }
+        assert_eq!(&reply, b"hello");
+
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn transport_reports_unencrypted_and_refuses_sasl_plain() {
+        assert!(!Tokio.is_encrypted());
+        let err = Cluster::connect_with_credentials(
+            Tokio,
+            &["127.0.0.1:1".to_owned()],
+            "plain-check",
+            Some(Credentials::plain("alice", "secret")),
+        )
+        .await
+        .err()
+        .expect("SASL/PLAIN must be rejected on unencrypted Tokio");
+        assert!(
+            matches!(err, Error::Sasl(_)),
+            "expected Error::Sasl before connecting, got: {err}"
+        );
+    }
+}

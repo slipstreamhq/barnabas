@@ -380,23 +380,26 @@ impl Assignor for CooperativeStickyAssignor {
         // it still has them, which is the overlap this protocol exists to
         // prevent. Java draws the same line — `memberData` filters by
         // generation, `computePartitionsTransferringOwnership` does not.
-        let mut owner: BTreeMap<&TopicPartition, &str> = BTreeMap::new();
+        let mut claimants: BTreeMap<&TopicPartition, Vec<&str>> = BTreeMap::new();
         for member in members {
             for tp in &member.owned {
-                owner.insert(tp, member.member_id.as_str());
+                claimants
+                    .entry(tp)
+                    .or_default()
+                    .push(member.member_id.as_str());
             }
         }
 
-        // Publish only what is not being taken from someone else.
+        // Publish only what is not being claimed by any *other* member.
+        // If two members both claim `tp` (e.g. a stale member alongside a live
+        // one), withhold it from both until the conflict resolves.
         target
             .into_iter()
             .map(|(member_id, partitions)| {
                 let kept = partitions
                     .into_iter()
-                    .filter(|tp| match owner.get(tp) {
-                        // Held by another member: it must revoke first, so this
-                        // round assigns it to nobody.
-                        Some(current) => *current == member_id,
+                    .filter(|tp| match claimants.get(tp) {
+                        Some(owners) => owners.iter().all(|current| *current == member_id),
                         // Unowned — free to hand out now.
                         None => true,
                     })
@@ -747,6 +750,31 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!(all.len(), before, "a partition was assigned twice");
+    }
+
+    /// Regression test (#9d): when both a stale member and a live member claim
+    /// the same partition, cooperative assignment must withhold it from both
+    /// (last-writer-wins in a single-owner map let live_B keep P0 while stale_A
+    /// was still reading it).
+    #[test]
+    fn cooperative_withholds_partition_claimed_by_two_members() {
+        let stale_a = Subscription {
+            member_id: "stale_a".to_owned(),
+            topics: vec!["t".to_owned()],
+            owned: vec![TopicPartition::new("t", 0)],
+            generation: 1,
+        };
+        let live_b = Subscription {
+            member_id: "live_b".to_owned(),
+            topics: vec!["t".to_owned()],
+            owned: vec![TopicPartition::new("t", 0)],
+            generation: 5,
+        };
+        let assignment = CooperativeStickyAssignor.assign(&[stale_a, live_b], &topics(&[("t", 1)]));
+        assert!(
+            assignment["stale_a"].is_empty() && assignment["live_b"].is_empty(),
+            "conflicting partition must be withheld from both claimants: {assignment:?}"
+        );
     }
 
     /// Every strategy must place every partition of a subscribed topic exactly

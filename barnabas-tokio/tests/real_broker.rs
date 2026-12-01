@@ -17,7 +17,7 @@
 //!   -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
 //!   -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
 //!   docker.io/apache/kafka:3.9.0
-//! cargo test -p barnabas-glommio -- --ignored --test-threads=1
+//! cargo test -p barnabas-tokio -- --ignored --test-threads=1
 //! ```
 //!
 //! The three replication-factor settings are required: `__transaction_state`
@@ -60,13 +60,15 @@ fn unique_topic(prefix: &str) -> String {
     format!("barnabas-{prefix}-{nanos}")
 }
 
-/// Multi-threaded on purpose — see the producer tests.
-fn run<F: std::future::Future<Output = ()>>(fut: impl FnOnce() -> F + 'static) {
+/// Multi-threaded on purpose, spawned onto worker threads to exercise `Send`.
+fn run<F: std::future::Future<Output = ()> + Send + 'static>(
+    fut: impl FnOnce() -> F + Send + 'static,
+) {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("build runtime")
-        .block_on(async move { fut().await });
+        .block_on(async move { tokio::spawn(fut()).await.expect("test task") });
 }
 
 #[test]
@@ -319,6 +321,88 @@ fn fetches_are_routed_to_the_partition_leader() {
     });
 }
 
+/// **Prefetch must not change what a consumer sees**, only when the request for
+/// it left. The same topic read both ways must give the same records in the
+/// same order.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn prefetch_returns_the_same_records() {
+    run(|| async {
+        let topic = unique_topic("prefetch");
+        let mut prod = TestProducer::connect(&broker(), &topic).await;
+        prod.create_topic().await;
+        prod.produce_plain(20).await;
+
+        let mut values = Vec::new();
+        for prefetch in [true, false] {
+            let mut consumer = Consumer::for_partition(
+                barnabas_tokio::Tokio,
+                &bootstrap(),
+                "barnabas-test",
+                &topic,
+                0,
+                EARLIEST,
+                IsolationLevel::ReadCommitted,
+            )
+            .await
+            .expect("assign");
+            consumer.set_prefetch(prefetch);
+
+            let records = fetch_until(&mut consumer, 20).await;
+            values.push(
+                records
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(values[0].len(), 20, "prefetching consumer lost records");
+        assert_eq!(values[0], values[1], "prefetch changed what was delivered");
+    });
+}
+
+/// **A seek must beat the fetch already in flight.**
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn a_seek_discards_the_fetch_already_in_flight() {
+    run(|| async {
+        let topic = unique_topic("seek-prefetch");
+        let mut prod = TestProducer::connect(&broker(), &topic).await;
+        prod.create_topic().await;
+        prod.produce_plain(10).await;
+
+        let mut consumer = Consumer::for_partition(
+            barnabas_tokio::Tokio,
+            &bootstrap(),
+            "barnabas-test",
+            &topic,
+            0,
+            EARLIEST,
+            IsolationLevel::ReadCommitted,
+        )
+        .await
+        .expect("assign");
+        consumer.set_max_wait(Duration::from_millis(200));
+
+        let first = fetch_until(&mut consumer, 1).await;
+        assert!(!first.is_empty());
+
+        consumer.seek(0);
+        let after = fetch_until(&mut consumer, 10).await;
+
+        let values: Vec<String> = after
+            .iter()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .collect();
+        assert_eq!(
+            values.first().map(String::as_str),
+            Some("v0"),
+            "seek did not take effect; got {values:?}"
+        );
+        assert_eq!(consumer.position(), 10);
+    });
+}
+
 /// Fetch until `want` records have arrived or the attempts run out. A single
 /// fetch is allowed to return nothing — an empty fetch is normal, not a
 /// failure — so tests that assert on content must poll.
@@ -341,4 +425,228 @@ async fn fetch_until(consumer: &mut Consumer, want: usize) -> Vec<bytes::Bytes> 
         }
     }
     out
+}
+
+/// **Batch-level filtering, end to end.**
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn batch_filtering_drops_only_the_aborted_transaction() {
+    run(|| async {
+        let topic = unique_topic("lean");
+        let mut prod = TestProducer::connect(&broker(), &topic).await;
+        prod.create_topic().await;
+        prod.init_transactions().await;
+
+        prod.produce_plain(4).await;
+        prod.begin().await;
+        prod.produce_txn(3).await; // aborted
+        prod.end(false).await;
+        prod.begin().await;
+        prod.produce_txn(2).await; // committed
+        prod.end(true).await;
+
+        let mut consumer = Consumer::for_partition(
+            barnabas_tokio::Tokio,
+            &bootstrap(),
+            "barnabas-test",
+            &topic,
+            0,
+            EARLIEST,
+            IsolationLevel::ReadCommitted,
+        )
+        .await
+        .expect("assign");
+
+        let values: Vec<String> = fetch_until(&mut consumer, 6)
+            .await
+            .iter()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .collect();
+
+        assert_eq!(
+            values.len(),
+            6,
+            "expected four plain and two committed records, got {values:?}"
+        );
+        assert!(
+            values.iter().filter(|v| v.starts_with('v')).count() >= 4,
+            "the plain records must survive: {values:?}"
+        );
+    });
+}
+
+// ── the ordinary consumer surface ──────────────────────────────────────────
+
+/// `end_offsets`, `beginning_offsets` and `lag` on a real log.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn offset_lookups_describe_the_log() {
+    run(|| async {
+        let topic = unique_topic("offsets");
+        let mut producer = TestProducer::connect(&broker(), &topic).await;
+        producer.create_topic_with_partitions(2).await;
+        producer.produce_plain(5).await;
+
+        let mut consumer = Consumer::for_partition(
+            barnabas_tokio::Tokio,
+            &bootstrap(),
+            "barnabas-offsets",
+            &topic,
+            0,
+            EARLIEST,
+            IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("assign");
+
+        let p0 = barnabas_core::group::TopicPartition::new(topic.clone(), 0);
+        let p1 = barnabas_core::group::TopicPartition::new(topic.clone(), 1);
+
+        let ends = consumer
+            .end_offsets(&[p0.clone(), p1.clone()])
+            .await
+            .expect("end");
+        assert_eq!(ends.get(&p0), Some(&5), "five records went to partition 0");
+        assert_eq!(ends.get(&p1), Some(&0), "partition 1 is empty");
+
+        let begins = consumer
+            .beginning_offsets(&[p0.clone(), p1.clone()])
+            .await
+            .expect("beginning");
+        assert_eq!(begins.get(&p0), Some(&0));
+
+        let lag = consumer.lag().await.expect("lag");
+        assert_eq!(lag.get(&p0), Some(&5));
+
+        let read = consumer.poll().await.expect("poll");
+        let count: usize = read.iter().map(barnabas_tokio::ConsumerRecords::len).sum();
+        assert!(count > 0, "should have read something");
+
+        let lag = consumer.lag().await.expect("lag after reading");
+        assert_eq!(
+            lag.get(&p0),
+            Some(&(5 - i64::try_from(count).unwrap())),
+            "lag is the log end minus where we are"
+        );
+    });
+}
+
+/// A timestamp lookup finds the first record at or after it, and a timestamp
+/// past the end of the log finds **nothing** — absent, not offset -1.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn offsets_for_times_finds_the_first_record_at_or_after() {
+    run(|| async {
+        let topic = unique_topic("times");
+        let mut producer = TestProducer::connect(&broker(), &topic).await;
+        producer.create_topic().await;
+        producer.produce_plain(3).await;
+
+        let mut consumer = Consumer::for_partition(
+            barnabas_tokio::Tokio,
+            &bootstrap(),
+            "barnabas-times",
+            &topic,
+            0,
+            EARLIEST,
+            IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("assign");
+
+        let p0 = barnabas_core::group::TopicPartition::new(topic.clone(), 0);
+
+        let from_the_beginning = consumer
+            .offsets_for_times(&[(p0.clone(), 0)])
+            .await
+            .expect("offsets for times");
+        assert_eq!(
+            from_the_beginning.get(&p0).map(|(offset, _)| *offset),
+            Some(0),
+            "everything was written after the epoch"
+        );
+
+        let far_future = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 3_600_000;
+        let nothing = consumer
+            .offsets_for_times(&[(p0.clone(), far_future)])
+            .await
+            .expect("offsets for times");
+        assert!(
+            nothing.is_empty(),
+            "no record at or after an hour from now: {nothing:?}"
+        );
+    });
+}
+
+/// A paused partition yields nothing and keeps its position; resuming it
+/// carries on from where it stopped rather than re-reading or skipping.
+#[test]
+#[ignore = "needs a Kafka broker on localhost:9092"]
+fn pausing_stops_a_partition_without_losing_its_place() {
+    run(|| async {
+        let topic = unique_topic("pause");
+        let mut producer = TestProducer::connect(&broker(), &topic).await;
+        producer.create_topic().await;
+        producer.produce_plain(4).await;
+
+        let mut consumer = Consumer::for_partition(
+            barnabas_tokio::Tokio,
+            &bootstrap(),
+            "barnabas-pause",
+            &topic,
+            0,
+            EARLIEST,
+            IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("assign");
+        consumer.set_max_wait(Duration::from_millis(100));
+
+        let p0 = barnabas_core::group::TopicPartition::new(topic.clone(), 0);
+
+        let first = consumer.poll().await.expect("poll");
+        let read: usize = first.iter().map(barnabas_tokio::ConsumerRecords::len).sum();
+        assert!(read > 0);
+        let position = consumer.position_of(&topic, 0).expect("a position");
+
+        consumer.pause(std::slice::from_ref(&p0));
+        assert!(consumer.is_paused(&topic, 0));
+        for _ in 0..3 {
+            let batch = consumer.poll().await.expect("poll while paused");
+            let n: usize = batch.iter().map(barnabas_tokio::ConsumerRecords::len).sum();
+            assert_eq!(n, 0, "a paused partition yields nothing");
+        }
+        assert_eq!(
+            consumer.position_of(&topic, 0),
+            Some(position),
+            "pausing must not move the position"
+        );
+        assert_eq!(
+            consumer.assignments().count(),
+            1,
+            "a paused partition is still assigned"
+        );
+
+        consumer.resume(&[p0]);
+        assert!(!consumer.is_paused(&topic, 0));
+        let mut after = 0;
+        for _ in 0..20 {
+            let batch = consumer.poll().await.expect("poll after resume");
+            after += batch
+                .iter()
+                .map(barnabas_tokio::ConsumerRecords::len)
+                .sum::<usize>();
+            if read + after >= 4 {
+                break;
+            }
+        }
+        assert_eq!(read + after, 4, "resuming carries on, it does not re-read");
+    });
 }

@@ -27,12 +27,13 @@ use barnabas_core::{BrokerAddr, Connection, Metadata};
 use bytes::Bytes;
 use kafka_protocol::messages::{
     metadata_request::MetadataRequestTopic, ApiKey, ApiVersionsRequest, ApiVersionsResponse,
-    MetadataRequest, MetadataResponse, SaslAuthenticateRequest, SaslAuthenticateResponse,
-    SaslHandshakeRequest, SaslHandshakeResponse, TopicName,
+    FindCoordinatorRequest, FindCoordinatorResponse, MetadataRequest, MetadataResponse,
+    SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 
-use crate::sasl::{plain_message, Credentials, SaslMechanism, ScramExchange};
+use crate::sasl::{base64_encode, try_plain_message, Credentials, SaslMechanism, ScramExchange};
 use crate::timeout::with_timeout;
 use crate::{check, Error, Result, Transport};
 
@@ -73,10 +74,22 @@ impl<T: Transport> Broker<T> {
         addr: &str,
         client_id: &str,
         credentials: Option<&Credentials>,
+        timeout: Duration,
     ) -> Result<Self> {
-        let stream = transport
-            .connect(addr)
+        // Refuse `SASL/PLAIN` over an unencrypted transport before opening a socket.
+        if let Some(creds) = credentials {
+            if creds.mechanism.requires_encryption() && !transport.is_encrypted() {
+                return Err(Error::Sasl(
+                    "SASL/PLAIN requires an encrypted (TLS) transport".to_owned(),
+                ));
+            }
+        }
+        let stream = with_timeout::<T, _>(timeout, transport.connect(addr))
             .await
+            .ok_or_else(|| Error::Timeout {
+                op: ApiKey::ApiVersions,
+                addr: addr.to_owned(),
+            })?
             .map_err(|source| Error::Connect {
                 addr: addr.to_owned(),
                 source,
@@ -93,18 +106,26 @@ impl<T: Transport> Broker<T> {
         let mut req = ApiVersionsRequest::default();
         req.client_software_name = StrBytes::from_string(client_id.to_owned());
         req.client_software_version = StrBytes::from_static_str("0.0.1");
-        let resp: ApiVersionsResponse = me.call(ApiKey::ApiVersions, 3, &req).await?;
+        let resp: ApiVersionsResponse =
+            with_timeout::<T, _>(timeout, me.call(ApiKey::ApiVersions, 3, &req))
+                .await
+                .ok_or_else(|| Error::Timeout {
+                    op: ApiKey::ApiVersions,
+                    addr: addr.to_owned(),
+                })??;
         check("ApiVersions", resp.error_code)?;
         for api in &resp.api_keys {
-            me.versions
-                .insert(api.api_key, (api.min_version, api.max_version));
+            if api.min_version <= api.max_version {
+                me.versions
+                    .insert(api.api_key, (api.min_version, api.max_version));
+            }
         }
 
         // Authentication comes after `ApiVersions` and before anything else: a
         // broker on a SASL listener rejects every other request until it has
         // happened.
         if let Some(credentials) = credentials {
-            me.authenticate(credentials).await?;
+            me.authenticate(credentials, addr, timeout).await?;
         }
 
         Ok(me)
@@ -115,11 +136,22 @@ impl<T: Transport> Broker<T> {
     /// Version 1 of `SaslAuthenticate`, which wraps the SASL bytes in a Kafka
     /// request. The older form wrote raw SASL frames onto the socket ahead of
     /// the protocol, which is unframed, undiagnosable, and not supported here.
-    async fn authenticate(&mut self, credentials: &Credentials) -> Result<()> {
+    async fn authenticate(
+        &mut self,
+        credentials: &Credentials,
+        addr: &str,
+        timeout: Duration,
+    ) -> Result<()> {
         let mut handshake = SaslHandshakeRequest::default();
         handshake.mechanism = StrBytes::from_string(credentials.mechanism.as_str().to_owned());
 
-        let resp: SaslHandshakeResponse = self.call(ApiKey::SaslHandshake, 1, &handshake).await?;
+        let resp: SaslHandshakeResponse =
+            with_timeout::<T, _>(timeout, self.call(ApiKey::SaslHandshake, 1, &handshake))
+                .await
+                .ok_or_else(|| Error::Timeout {
+                    op: ApiKey::SaslHandshake,
+                    addr: addr.to_owned(),
+                })??;
         if resp.error_code != 0 {
             // The broker lists what it *would* accept, which is the single most
             // useful thing to say when authentication fails at this stage.
@@ -137,16 +169,17 @@ impl<T: Transport> Broker<T> {
 
         match credentials.mechanism {
             SaslMechanism::Plain => {
-                self.sasl_exchange(plain_message(credentials)).await?;
+                let msg = try_plain_message(credentials).map_err(|e| Error::Sasl(e.to_string()))?;
+                self.sasl_exchange(msg, addr, timeout).await?;
             }
             SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512 => {
-                let nonce = self.scram_nonce();
+                let nonce = Self::scram_nonce()?;
                 let (mut exchange, client_first) = ScramExchange::start(credentials, &nonce);
-                let server_first = self.sasl_exchange(client_first).await?;
+                let server_first = self.sasl_exchange(client_first, addr, timeout).await?;
                 let client_final = exchange
                     .client_final(&server_first)
                     .map_err(|e| Error::Sasl(e.to_string()))?;
-                let server_final = self.sasl_exchange(client_final).await?;
+                let server_final = self.sasl_exchange(client_final, addr, timeout).await?;
                 // Verifying is what proves the peer knows the password. A
                 // client that skips it authenticates to anyone.
                 exchange
@@ -157,10 +190,21 @@ impl<T: Transport> Broker<T> {
         Ok(())
     }
 
-    async fn sasl_exchange(&mut self, bytes: Vec<u8>) -> Result<Bytes> {
+    async fn sasl_exchange(
+        &mut self,
+        bytes: Vec<u8>,
+        addr: &str,
+        timeout: Duration,
+    ) -> Result<Bytes> {
         let mut req = SaslAuthenticateRequest::default();
         req.auth_bytes = Bytes::from(bytes);
-        let resp: SaslAuthenticateResponse = self.call(ApiKey::SaslAuthenticate, 1, &req).await?;
+        let resp: SaslAuthenticateResponse =
+            with_timeout::<T, _>(timeout, self.call(ApiKey::SaslAuthenticate, 1, &req))
+                .await
+                .ok_or_else(|| Error::Timeout {
+                    op: ApiKey::SaslAuthenticate,
+                    addr: addr.to_owned(),
+                })??;
         if resp.error_code != 0 {
             return Err(Error::Sasl(resp.error_message.map_or_else(
                 || "authentication failed".to_owned(),
@@ -170,22 +214,13 @@ impl<T: Transport> Broker<T> {
         Ok(resp.auth_bytes)
     }
 
-    /// A nonce for SCRAM: unique per exchange, and unpredictable enough that a
-    /// replayed server-first cannot be matched to a future exchange.
-    ///
-    /// Built from the address of a stack local and a counter rather than a
-    /// `rand` dependency — SCRAM needs the client nonce to be *fresh*, not
-    /// cryptographically random, since the security rests on the shared secret.
-    fn scram_nonce(&self) -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let local = 0u8;
-        let entropy = std::ptr::addr_of!(local) as usize;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        format!("{counter:x}{entropy:x}{nanos:x}")
+    /// A cryptographically random SCRAM client nonce (192 bits of OS CSPRNG
+    /// entropy, base64-encoded — RFC 5802 §5.1).
+    fn scram_nonce() -> Result<String> {
+        let mut raw = [0u8; 24];
+        getrandom::fill(&mut raw)
+            .map_err(|e| Error::Sasl(format!("OS CSPRNG failed for SCRAM nonce: {e}")))?;
+        Ok(base64_encode(&raw))
     }
 
     /// Send one request and read its response.
@@ -210,6 +245,20 @@ impl<T: Transport> Broker<T> {
         Req: Encodable,
         Resp: Decodable,
     {
+        let version = self.negotiated(api_key, version);
+        self.call_versioned(api_key, version, req).await
+    }
+
+    pub(crate) async fn call_versioned<Req, Resp>(
+        &mut self,
+        api_key: ApiKey,
+        version: i16,
+        req: &Req,
+    ) -> Result<Resp>
+    where
+        Req: Encodable,
+        Resp: Decodable,
+    {
         if self.conn.in_flight() != 0 {
             return Err(Error::ConnectionBusy {
                 op: api_key,
@@ -217,7 +266,7 @@ impl<T: Transport> Broker<T> {
                 in_flight: self.conn.in_flight(),
             });
         }
-        self.send(api_key, version, req).await?;
+        self.send_versioned(api_key, version, req).await?;
         self.recv().await
     }
 
@@ -230,8 +279,8 @@ impl<T: Transport> Broker<T> {
     /// against a broker whose `ApiVersions` says nothing useful.
     fn negotiated(&self, api_key: ApiKey, preferred: i16) -> i16 {
         match self.versions.get(&(api_key as i16)) {
-            Some((min, max)) => preferred.clamp(*min, *max),
-            None => preferred,
+            Some((min, max)) if min <= max => preferred.clamp(*min, *max),
+            _ => preferred,
         }
     }
 
@@ -249,6 +298,15 @@ impl<T: Transport> Broker<T> {
         req: &Req,
     ) -> Result<()> {
         let version = self.negotiated(api_key, version);
+        self.send_versioned(api_key, version, req).await
+    }
+
+    pub(crate) async fn send_versioned<Req: Encodable>(
+        &mut self,
+        api_key: ApiKey,
+        version: i16,
+        req: &Req,
+    ) -> Result<()> {
         let wire = self.conn.request(api_key, version, req)?;
         T::write_all(&mut self.stream, &wire).await?;
         Ok(())
@@ -345,6 +403,22 @@ impl<T: Transport> Cluster<T> {
     /// # Errors
     /// If no bootstrap address answers.
     pub async fn connect(transport: T, bootstrap: &[String], client_id: &str) -> Result<Self> {
+        Self::connect_with_credentials(transport, bootstrap, client_id, None).await
+    }
+
+    /// Connect to the first reachable bootstrap address, authenticating the
+    /// bootstrap connection (and every subsequent broker connection) with
+    /// `credentials`.
+    ///
+    /// # Errors
+    /// If no bootstrap address answers, or SASL authentication fails (including
+    /// attempting `SASL/PLAIN` over an unencrypted transport).
+    pub async fn connect_with_credentials(
+        transport: T,
+        bootstrap: &[String],
+        client_id: &str,
+        credentials: Option<Credentials>,
+    ) -> Result<Self> {
         let mut me = Self {
             transport,
             client_id: client_id.to_owned(),
@@ -353,13 +427,13 @@ impl<T: Transport> Cluster<T> {
             coordinator_conns: HashMap::new(),
             metadata: Metadata::new(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            credentials: None,
+            credentials,
             allow_auto_topic_creation: true,
             refreshed_at: HashMap::new(),
             metadata_max_age: Duration::from_secs(300),
         };
-        // Touch one bootstrap address so a bad configuration fails here rather
-        // than at the first fetch.
+        // Touch one bootstrap address so a bad configuration or bad credentials
+        // fail here rather than at the first request.
         me.any_broker().await?;
         Ok(me)
     }
@@ -430,27 +504,32 @@ impl<T: Transport> Cluster<T> {
         Resp: Decodable,
     {
         for attempt in 0..2 {
-            let broker = self.broker_at(addr).await?;
-            if broker.in_flight() != 0 {
-                return Err(Error::ConnectionBusy {
-                    op: api_key,
-                    addr: addr.to_owned(),
-                    in_flight: broker.in_flight(),
-                });
+            if let Some(existing) = self.conns.get(addr) {
+                if existing.in_flight() != 0 {
+                    return Err(Error::ConnectionBusy {
+                        op: api_key,
+                        addr: addr.to_owned(),
+                        in_flight: existing.in_flight(),
+                    });
+                }
             }
+            // Checkout BEFORE awaiting so future drop/cancellation, codec
+            // errors, or timeouts leave the poisoned socket evicted.
+            let mut broker = self.take_broker(addr).await?;
             let outcome = with_timeout::<T, _>(timeout, broker.call(api_key, version, req)).await;
 
             match outcome {
-                Some(Ok(resp)) => return Ok(resp),
+                Some(Ok(resp)) => {
+                    self.conns.insert(addr.to_owned(), broker);
+                    return Ok(resp);
+                }
                 Some(Err(Error::Io(e))) => {
-                    self.conns.remove(addr);
                     if attempt == 1 {
                         return Err(Error::Io(e));
                     }
                 }
                 Some(Err(e)) => return Err(e),
                 None => {
-                    self.conns.remove(addr);
                     return Err(Error::Timeout {
                         op: api_key,
                         addr: addr.to_owned(),
@@ -461,10 +540,87 @@ impl<T: Transport> Cluster<T> {
         unreachable!("the loop returns on its last attempt")
     }
 
+    /// Like [`Self::call_at_with_timeout`], building the request for the
+    /// broker's exact negotiated protocol version (required for RPCs whose
+    /// wire fields change across versions, such as `DeleteTopics` v5 vs v6).
+    pub(crate) async fn call_at_negotiated_with_timeout<Req, Resp, F>(
+        &mut self,
+        addr: &str,
+        api_key: ApiKey,
+        preferred: i16,
+        build_req: F,
+        timeout: Duration,
+    ) -> Result<(i16, Resp)>
+    where
+        Req: Encodable,
+        Resp: Decodable,
+        F: Fn(i16) -> Req,
+    {
+        for attempt in 0..2 {
+            if let Some(existing) = self.conns.get(addr) {
+                if existing.in_flight() != 0 {
+                    return Err(Error::ConnectionBusy {
+                        op: api_key,
+                        addr: addr.to_owned(),
+                        in_flight: existing.in_flight(),
+                    });
+                }
+            }
+            let mut broker = self.take_broker(addr).await?;
+            let version = broker.negotiated(api_key, preferred);
+            let req = build_req(version);
+            let outcome =
+                with_timeout::<T, _>(timeout, broker.call_versioned(api_key, version, &req)).await;
+
+            match outcome {
+                Some(Ok(resp)) => {
+                    self.conns.insert(addr.to_owned(), broker);
+                    return Ok((version, resp));
+                }
+                Some(Err(Error::Io(e))) => {
+                    if attempt == 1 {
+                        return Err(Error::Io(e));
+                    }
+                }
+                Some(Err(e)) => return Err(e),
+                None => {
+                    return Err(Error::Timeout {
+                        op: api_key,
+                        addr: addr.to_owned(),
+                    });
+                }
+            }
+        }
+        unreachable!("the loop returns on its last attempt")
+    }
+
+    pub(crate) async fn call_at_negotiated<Req, Resp, F>(
+        &mut self,
+        addr: &str,
+        api_key: ApiKey,
+        preferred: i16,
+        build_req: F,
+    ) -> Result<(i16, Resp)>
+    where
+        Req: Encodable,
+        Resp: Decodable,
+        F: Fn(i16) -> Req,
+    {
+        let timeout = self.request_timeout;
+        self.call_at_negotiated_with_timeout(addr, api_key, preferred, build_req, timeout)
+            .await
+    }
+
+    /// Evict a connection from the pool (for example after a malformed response).
+    pub(crate) fn evict_connection(&mut self, addr: &str) {
+        self.conns.remove(addr);
+    }
+
     /// Write a request to `addr` and leave it outstanding.
     ///
-    /// Reconnects once if the pooled connection turns out to be dead, like
-    /// [`Self::call_at`]. Pair with [`Self::recv_many`].
+    /// Reconnects once if an **idle** pooled connection turns out to be dead.
+    /// When requests are already in flight on `addr`, never reconnects silently
+    /// — doing so would hide the loss of prior pipelined rounds on that socket.
     pub(crate) async fn send_at<Req: Encodable>(
         &mut self,
         api_key: ApiKey,
@@ -472,17 +628,27 @@ impl<T: Transport> Cluster<T> {
         addr: &str,
         req: &Req,
     ) -> Result<()> {
+        let timeout = self.request_timeout;
         for attempt in 0..2 {
-            let broker = self.broker_at(addr).await?;
-            match broker.send(api_key, version, req).await {
-                Ok(()) => return Ok(()),
-                Err(Error::Io(e)) => {
-                    self.conns.remove(addr);
-                    if attempt == 1 {
+            let mut broker = self.take_broker(addr).await?;
+            let was_idle = broker.in_flight() == 0;
+            match with_timeout::<T, _>(timeout, broker.send(api_key, version, req)).await {
+                Some(Ok(())) => {
+                    self.conns.insert(addr.to_owned(), broker);
+                    return Ok(());
+                }
+                Some(Err(Error::Io(e))) => {
+                    if !was_idle || attempt == 1 {
                         return Err(Error::Io(e));
                     }
                 }
-                Err(e) => return Err(e),
+                Some(Err(e)) => return Err(e),
+                None => {
+                    return Err(Error::Timeout {
+                        op: api_key,
+                        addr: addr.to_owned(),
+                    });
+                }
             }
         }
         unreachable!("the loop returns on its last attempt")
@@ -536,11 +702,9 @@ impl<T: Transport> Cluster<T> {
                     self.conns.insert(addr, broker);
                     Ok(resp)
                 }
-                Some(Err(e @ Error::Io(_))) => Err(e),
-                Some(Err(e)) => {
-                    self.conns.insert(addr, broker);
-                    Err(e)
-                }
+                // Any I/O, codec, correlation, or timeout failure leaves the
+                // socket evicted rather than re-inserting a desynchronized stream.
+                Some(Err(e)) => Err(e),
                 None => Err(Error::Timeout { op, addr }),
             });
         }
@@ -600,29 +764,28 @@ impl<T: Transport> Cluster<T> {
         Resp: Decodable,
     {
         for attempt in 0..2 {
-            if !self.coordinator_conns.contains_key(addr) {
-                let broker = Broker::<T>::connect(
-                    &self.transport,
-                    addr,
-                    &self.client_id,
-                    self.credentials.as_ref(),
-                )
-                .await?;
-                self.coordinator_conns.insert(addr.to_owned(), broker);
+            if let Some(existing) = self.coordinator_conns.get(addr) {
+                if existing.in_flight() != 0 {
+                    return Err(Error::ConnectionBusy {
+                        op: api_key,
+                        addr: addr.to_owned(),
+                        in_flight: existing.in_flight(),
+                    });
+                }
             }
-            let broker = self.coordinator_conns.get_mut(addr).expect("just inserted");
-
+            let mut broker = self.take_coordinator_broker(addr).await?;
             match with_timeout::<T, _>(timeout, broker.call(api_key, version, req)).await {
-                Some(Ok(resp)) => return Ok(resp),
+                Some(Ok(resp)) => {
+                    self.coordinator_conns.insert(addr.to_owned(), broker);
+                    return Ok(resp);
+                }
                 Some(Err(Error::Io(e))) => {
-                    self.coordinator_conns.remove(addr);
                     if attempt == 1 {
                         return Err(Error::Io(e));
                     }
                 }
                 Some(Err(e)) => return Err(e),
                 None => {
-                    self.coordinator_conns.remove(addr);
                     return Err(Error::Timeout {
                         op: api_key,
                         addr: addr.to_owned(),
@@ -631,6 +794,77 @@ impl<T: Transport> Cluster<T> {
             }
         }
         unreachable!("the loop returns on its last attempt")
+    }
+
+    /// As [`Self::call_coordinator`], building the request for the broker's
+    /// negotiated version.
+    pub(crate) async fn call_coordinator_negotiated<Req, Resp, F>(
+        &mut self,
+        addr: &str,
+        api_key: ApiKey,
+        preferred: i16,
+        build_req: F,
+        timeout: Duration,
+    ) -> Result<(i16, Resp)>
+    where
+        Req: Encodable,
+        Resp: Decodable,
+        F: Fn(i16) -> Req,
+    {
+        for attempt in 0..2 {
+            if let Some(existing) = self.coordinator_conns.get(addr) {
+                if existing.in_flight() != 0 {
+                    return Err(Error::ConnectionBusy {
+                        op: api_key,
+                        addr: addr.to_owned(),
+                        in_flight: existing.in_flight(),
+                    });
+                }
+            }
+            let mut broker = self.take_coordinator_broker(addr).await?;
+            let version = broker.negotiated(api_key, preferred);
+            let req = build_req(version);
+            match with_timeout::<T, _>(timeout, broker.call_versioned(api_key, version, &req)).await
+            {
+                Some(Ok(resp)) => {
+                    self.coordinator_conns.insert(addr.to_owned(), broker);
+                    return Ok((version, resp));
+                }
+                Some(Err(Error::Io(e))) => {
+                    if attempt == 1 {
+                        return Err(Error::Io(e));
+                    }
+                }
+                Some(Err(e)) => return Err(e),
+                None => {
+                    return Err(Error::Timeout {
+                        op: api_key,
+                        addr: addr.to_owned(),
+                    });
+                }
+            }
+        }
+        unreachable!("the loop returns on its last attempt")
+    }
+
+    /// Send a version-negotiated request to any broker on the dedicated
+    /// coordinator connection pool, never colliding with prefetched `Fetch`
+    /// traffic on `self.conns`.
+    pub(crate) async fn call_any_coordinator_negotiated<Req, Resp, F>(
+        &mut self,
+        api_key: ApiKey,
+        preferred: i16,
+        build_req: F,
+    ) -> Result<(i16, Resp)>
+    where
+        Req: Encodable,
+        Resp: Decodable,
+        F: Fn(i16) -> Req,
+    {
+        let addr = self.any_coordinator_addr().await?;
+        let timeout = self.request_timeout;
+        self.call_coordinator_negotiated(&addr, api_key, preferred, build_req, timeout)
+            .await
     }
 
     /// As [`Self::call_at`], for requests any broker can serve.
@@ -644,17 +878,73 @@ impl<T: Transport> Cluster<T> {
         Req: Encodable,
         Resp: Decodable,
     {
-        let addr = {
-            let broker_addr = self.any_broker_addr().await?;
-            broker_addr
-        };
+        let addr = self.any_broker_addr().await?;
         self.call_at(&addr, api_key, version, req).await
     }
 
-    /// The address of some live-looking broker, connecting if the pool is
-    /// empty.
+    /// As [`Self::call_any`], building the request for the broker's exact
+    /// negotiated version.
+    pub(crate) async fn call_any_negotiated<Req, Resp, F>(
+        &mut self,
+        api_key: ApiKey,
+        preferred: i16,
+        build_req: F,
+    ) -> Result<(i16, Resp)>
+    where
+        Req: Encodable,
+        Resp: Decodable,
+        F: Fn(i16) -> Req,
+    {
+        let addr = self.any_broker_addr().await?;
+        self.call_at_negotiated(&addr, api_key, preferred, build_req)
+            .await
+    }
+
+    /// The address of some live-looking broker, preferring an idle connection
+    /// so we do not collide with an in-flight prefetch.
     async fn any_broker_addr(&mut self) -> Result<String> {
+        if let Some(addr) = self
+            .conns
+            .iter()
+            .find(|(_, b)| b.in_flight() == 0)
+            .map(|(a, _)| a.clone())
+        {
+            return Ok(addr);
+        }
+        let mut last_err = None;
+        for addr in self.bootstrap.clone() {
+            if self.conns.contains_key(&addr) {
+                continue;
+            }
+            match Broker::<T>::connect(
+                &self.transport,
+                &addr,
+                &self.client_id,
+                self.credentials.as_ref(),
+                self.request_timeout,
+            )
+            .await
+            {
+                Ok(broker) => {
+                    self.conns.insert(addr.clone(), broker);
+                    return Ok(addr);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
         if let Some(addr) = self.conns.keys().next().cloned() {
+            return Ok(addr);
+        }
+        Err(last_err.unwrap_or(Error::Missing("bootstrap address")))
+    }
+
+    async fn any_coordinator_addr(&mut self) -> Result<String> {
+        if let Some(addr) = self
+            .coordinator_conns
+            .iter()
+            .find(|(_, b)| b.in_flight() == 0)
+            .map(|(a, _)| a.clone())
+        {
             return Ok(addr);
         }
         let mut last_err = None;
@@ -664,11 +954,12 @@ impl<T: Transport> Cluster<T> {
                 &addr,
                 &self.client_id,
                 self.credentials.as_ref(),
+                self.request_timeout,
             )
             .await
             {
                 Ok(broker) => {
-                    self.conns.insert(addr.clone(), broker);
+                    self.coordinator_conns.insert(addr.clone(), broker);
                     return Ok(addr);
                 }
                 Err(e) => last_err = Some(e),
@@ -694,43 +985,36 @@ impl<T: Transport> Cluster<T> {
     /// Used for requests that any broker can serve — `Metadata` above all,
     /// which is what makes bootstrapping work at all.
     pub(crate) async fn any_broker(&mut self) -> Result<&mut Broker<T>> {
-        if let Some(addr) = self.conns.keys().next().cloned() {
-            return Ok(self.conns.get_mut(&addr).expect("just found"));
-        }
-
-        let mut last_err = None;
-        for addr in self.bootstrap.clone() {
-            match Broker::<T>::connect(
-                &self.transport,
-                &addr,
-                &self.client_id,
-                self.credentials.as_ref(),
-            )
-            .await
-            {
-                Ok(broker) => {
-                    self.conns.insert(addr.clone(), broker);
-                    return Ok(self.conns.get_mut(&addr).expect("just inserted"));
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or(Error::Missing("bootstrap address")))
+        let addr = self.any_broker_addr().await?;
+        Ok(self.conns.get_mut(&addr).expect("just found or inserted"))
     }
 
-    /// Connect to `addr` if not already connected, and return it.
-    pub(crate) async fn broker_at(&mut self, addr: &str) -> Result<&mut Broker<T>> {
-        if !self.conns.contains_key(addr) {
-            let broker = Broker::<T>::connect(
-                &self.transport,
-                addr,
-                &self.client_id,
-                self.credentials.as_ref(),
-            )
-            .await?;
-            self.conns.insert(addr.to_owned(), broker);
+    async fn take_broker(&mut self, addr: &str) -> Result<Broker<T>> {
+        if let Some(broker) = self.conns.remove(addr) {
+            return Ok(broker);
         }
-        Ok(self.conns.get_mut(addr).expect("just inserted"))
+        Broker::<T>::connect(
+            &self.transport,
+            addr,
+            &self.client_id,
+            self.credentials.as_ref(),
+            self.request_timeout,
+        )
+        .await
+    }
+
+    async fn take_coordinator_broker(&mut self, addr: &str) -> Result<Broker<T>> {
+        if let Some(broker) = self.coordinator_conns.remove(addr) {
+            return Ok(broker);
+        }
+        Broker::<T>::connect(
+            &self.transport,
+            addr,
+            &self.client_id,
+            self.credentials.as_ref(),
+            self.request_timeout,
+        )
+        .await
     }
 
     /// Ask any broker for `topic`'s metadata and merge it in.
@@ -738,13 +1022,48 @@ impl<T: Transport> Cluster<T> {
     /// # Errors
     /// If no broker answers, or the topic carries an error code.
     pub async fn refresh_metadata(&mut self, topic: &str) -> Result<()> {
-        let mut req_topic = MetadataRequestTopic::default();
-        req_topic.name = Some(TopicName(StrBytes::from_string(topic.to_owned())));
-        let mut req = MetadataRequest::default();
-        req.topics = Some(vec![req_topic]);
-        req.allow_auto_topic_creation = self.allow_auto_topic_creation;
+        let allow_auto = self.allow_auto_topic_creation;
+        let (_, resp): (i16, MetadataResponse) = self
+            .call_any_negotiated(ApiKey::Metadata, 12, |version| {
+                let mut req_topic = MetadataRequestTopic::default();
+                req_topic.name = Some(TopicName(StrBytes::from_string(topic.to_owned())));
+                let mut req = MetadataRequest::default();
+                req.topics = Some(vec![req_topic]);
+                req.allow_auto_topic_creation = if version >= 4 { allow_auto } else { true };
+                req
+            })
+            .await?;
+        self.apply_topic_metadata(topic, &resp)
+    }
 
-        let resp: MetadataResponse = self.call_any(ApiKey::Metadata, 12, &req).await?;
+    /// Refresh `topic`'s metadata over the dedicated coordinator connection
+    /// pool so group-leader assignment never collides with a prefetched fetch.
+    pub(crate) async fn partition_count_via_coordinator(&mut self, topic: &str) -> Result<i32> {
+        if self.metadata.partition_count(topic) == 0 || self.is_metadata_stale(topic) {
+            let allow_auto = self.allow_auto_topic_creation;
+            let (_, resp): (i16, MetadataResponse) = self
+                .call_any_coordinator_negotiated(ApiKey::Metadata, 12, |version| {
+                    let mut req_topic = MetadataRequestTopic::default();
+                    req_topic.name = Some(TopicName(StrBytes::from_string(topic.to_owned())));
+                    let mut req = MetadataRequest::default();
+                    req.topics = Some(vec![req_topic]);
+                    req.allow_auto_topic_creation = if version >= 4 { allow_auto } else { true };
+                    req
+                })
+                .await?;
+            self.apply_topic_metadata(topic, &resp)?;
+        }
+        let count = self.metadata.partition_count(topic);
+        if count == 0 {
+            return Err(Error::NoLeader {
+                topic: topic.to_owned(),
+                partition: -1,
+            });
+        }
+        Ok(count)
+    }
+
+    fn apply_topic_metadata(&mut self, topic: &str, resp: &MetadataResponse) -> Result<()> {
         for t in &resp.topics {
             let code = barnabas_core::ErrorCode(t.error_code);
             // An invalid-metadata code is "not yet", not "no": a topic being
@@ -754,7 +1073,7 @@ impl<T: Transport> Cluster<T> {
                 check("Metadata", t.error_code)?;
             }
         }
-        self.metadata.update(&resp);
+        self.metadata.update(resp);
         self.refreshed_at.insert(topic.to_owned(), Instant::now());
         Ok(())
     }
@@ -810,10 +1129,14 @@ impl<T: Transport> Cluster<T> {
     /// # Errors
     /// If no broker answers.
     pub async fn refresh_cluster(&mut self) -> Result<()> {
-        let mut req = MetadataRequest::default();
-        req.topics = Some(Vec::new());
-        req.allow_auto_topic_creation = false;
-        let resp: MetadataResponse = self.call_any(ApiKey::Metadata, 12, &req).await?;
+        let (_, resp): (i16, MetadataResponse) = self
+            .call_any_negotiated(ApiKey::Metadata, 12, |version| {
+                let mut req = MetadataRequest::default();
+                req.topics = Some(Vec::new());
+                req.allow_auto_topic_creation = version < 4;
+                req
+            })
+            .await?;
         self.metadata.update(&resp);
         Ok(())
     }
@@ -896,5 +1219,87 @@ impl<T: Transport> Cluster<T> {
     #[must_use]
     pub fn connection_count(&self) -> usize {
         self.conns.len()
+    }
+}
+
+/// Build a `FindCoordinatorRequest` matching the broker's negotiated version
+/// (`key` on v0..=3, `coordinator_keys` on v4..=6).
+pub(crate) fn find_coordinator_request(
+    version: i16,
+    key: &str,
+    key_type: i8,
+) -> FindCoordinatorRequest {
+    let mut req = FindCoordinatorRequest::default();
+    if version >= 1 {
+        req.key_type = key_type;
+    }
+    if version >= 4 {
+        req.coordinator_keys = vec![StrBytes::from_string(key.to_owned())];
+    } else {
+        req.key = StrBytes::from_string(key.to_owned());
+    }
+    req
+}
+
+/// Extract `(error_code, formatted_host_port)` from a `FindCoordinatorResponse`,
+/// supporting v0..=3 top-level fields, v4..=6 `coordinators`, and IPv6 bracketing.
+pub(crate) fn parse_find_coordinator_response(
+    version: i16,
+    resp: &FindCoordinatorResponse,
+) -> (i16, String) {
+    if version >= 4 {
+        if let Some(c) = resp.coordinators.first() {
+            return (
+                c.error_code,
+                barnabas_core::metadata::format_host_port(c.host.as_str(), c.port),
+            );
+        }
+        return (
+            barnabas_core::ErrorCode::COORDINATOR_NOT_AVAILABLE.0,
+            String::new(),
+        );
+    }
+    (
+        resp.error_code,
+        barnabas_core::metadata::format_host_port(resp.host.as_str(), resp.port),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    struct DummyTransport;
+    impl Transport for DummyTransport {
+        type Stream = ();
+        async fn connect(&self, _addr: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn read(_stream: &mut (), _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+        async fn write_all(_stream: &mut (), _buf: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn sleep(_dur: Duration) {}
+    }
+
+    /// Regression test (#14): SCRAM client nonces use 192 bits (24 bytes -> 32
+    /// base64 chars) from the OS CSPRNG and never repeat across calls.
+    #[test]
+    fn scram_nonce_is_192_bits_and_unique() {
+        let mut seen = HashSet::new();
+        for _ in 0..16 {
+            let nonce = Broker::<DummyTransport>::scram_nonce().expect("os csprng");
+            assert_eq!(nonce.len(), 32);
+            assert!(
+                nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'),
+                "unexpected char in base64 nonce: {nonce}"
+            );
+            assert!(seen.insert(nonce), "CSPRNG nonce collided");
+        }
     }
 }

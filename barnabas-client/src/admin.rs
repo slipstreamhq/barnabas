@@ -94,8 +94,28 @@ impl<T: Transport> Admin<T> {
     /// # Errors
     /// If no bootstrap address answers.
     pub async fn connect(transport: T, bootstrap: &[String], client_id: &str) -> Result<Self> {
+        Self::connect_with_credentials(transport, bootstrap, client_id, None).await
+    }
+
+    /// Connect to the cluster, authenticating bootstrap and subsequent broker
+    /// connections with `credentials`.
+    ///
+    /// # Errors
+    /// If no bootstrap address answers or authentication fails.
+    pub async fn connect_with_credentials(
+        transport: T,
+        bootstrap: &[String],
+        client_id: &str,
+        credentials: Option<crate::Credentials>,
+    ) -> Result<Self> {
         Ok(Self {
-            cluster: Cluster::connect(transport, bootstrap, client_id).await?,
+            cluster: Cluster::connect_with_credentials(
+                transport,
+                bootstrap,
+                client_id,
+                credentials,
+            )
+            .await?,
             timeout_ms: 30_000,
         })
     }
@@ -111,23 +131,25 @@ impl<T: Transport> Admin<T> {
         &mut self.cluster
     }
 
-    /// Send a request to the controller, re-discovering it on
-    /// `NOT_CONTROLLER`.
+    /// Send a request to the controller, re-discovering it on `NOT_CONTROLLER`
+    /// or a dropped controller connection, and building the request for the
+    /// controller's negotiated protocol version.
     ///
-    /// `error_of` returns the first error the response carries; `Ok(0)` means
-    /// the whole response succeeded.
-    async fn controller_call<Req, Resp, F>(
+    /// `error_of` validates the response shape and returns the first non-zero
+    /// error code (or `Ok(0)` when every item succeeded).
+    async fn controller_call_negotiated<Req, Resp, B, F>(
         &mut self,
         op: &'static str,
         api_key: ApiKey,
-        version: i16,
-        req: &Req,
+        preferred: i16,
+        build_req: B,
         error_of: F,
     ) -> Result<Resp>
     where
         Req: kafka_protocol::protocol::Encodable,
         Resp: kafka_protocol::protocol::Decodable,
-        F: Fn(&Resp) -> i16,
+        B: Fn(i16) -> Req,
+        F: Fn(&Resp) -> Result<i16>,
     {
         for attempt in 0..MAX_RETRIES {
             let addr = match self.cluster.controller_addr().await {
@@ -139,9 +161,22 @@ impl<T: Transport> Admin<T> {
                 }
                 Err(e) => return Err(e),
             };
-            let resp: Resp = self.cluster.call_at(&addr, api_key, version, req).await?;
+            let (_, resp): (i16, Resp) = match self
+                .cluster
+                .call_at_negotiated(&addr, api_key, preferred, &build_req)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(Error::Io(_)) if attempt + 1 < MAX_RETRIES => {
+                    // The controller may have died or stepped down mid-call.
+                    self.cluster.invalidate_controller();
+                    T::sleep(BACKOFF).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
 
-            let code = ErrorCode(error_of(&resp));
+            let code = ErrorCode(error_of(&resp)?);
             if code.is_ok() {
                 return Ok(resp);
             }
@@ -180,42 +215,49 @@ impl<T: Transport> Admin<T> {
         if topics.is_empty() {
             return Ok(());
         }
-        let mut req = CreateTopicsRequest::default();
-        req.timeout_ms = self.timeout_ms;
-        req.topics = topics
-            .iter()
-            .map(|topic| {
-                let mut entry = CreatableTopic::default();
-                entry.name = TopicName(StrBytes::from_string(topic.name.clone()));
-                entry.num_partitions = topic.partitions;
-                entry.replication_factor = topic.replication_factor;
-                entry.configs = topic
-                    .config
-                    .iter()
-                    .map(|(key, value)| {
-                        let mut config =
-                            kafka_protocol::messages::create_topics_request::CreatableTopicConfig::default();
-                        config.name = StrBytes::from_string(key.clone());
-                        config.value = Some(StrBytes::from_string(value.clone()));
-                        config
-                    })
-                    .collect();
-                entry
-            })
-            .collect();
+        let timeout_ms = self.timeout_ms;
+        let expected = topics.len();
 
         let _: CreateTopicsResponse = self
-            .controller_call(
+            .controller_call_negotiated(
                 "CreateTopics",
                 ApiKey::CreateTopics,
                 5,
-                &req,
+                |_version| {
+                    let mut req = CreateTopicsRequest::default();
+                    req.timeout_ms = timeout_ms;
+                    req.topics = topics
+                        .iter()
+                        .map(|topic| {
+                            let mut entry = CreatableTopic::default();
+                            entry.name = TopicName(StrBytes::from_string(topic.name.clone()));
+                            entry.num_partitions = topic.partitions;
+                            entry.replication_factor = topic.replication_factor;
+                            entry.configs = topic
+                                .config
+                                .iter()
+                                .map(|(key, value)| {
+                                    let mut config =
+                                        kafka_protocol::messages::create_topics_request::CreatableTopicConfig::default();
+                                    config.name = StrBytes::from_string(key.clone());
+                                    config.value = Some(StrBytes::from_string(value.clone()));
+                                    config
+                                })
+                                .collect();
+                            entry
+                        })
+                        .collect();
+                    req
+                },
                 |r: &CreateTopicsResponse| {
-                    r.topics
+                    if r.topics.len() < expected {
+                        return Err(Error::Missing("CreateTopics result"));
+                    }
+                    Ok(r.topics
                         .iter()
                         .map(|t| t.error_code)
                         .find(|c| *c != 0)
-                        .unwrap_or(0)
+                        .unwrap_or(0))
                 },
             )
             .await?;
@@ -247,38 +289,59 @@ impl<T: Transport> Admin<T> {
     /// Delete topics. Asynchronous on the broker: the response means the
     /// deletion was accepted, not that the log files are gone.
     ///
+    /// Adapts to the controller's negotiated `DeleteTopics` version: v6 uses
+    /// `topics`, while v1..=5 (such as Redpanda v24.2) use `topic_names`.
+    ///
     /// # Errors
     /// If the controller rejects any of them.
     pub async fn delete_topics(&mut self, names: &[String]) -> Result<()> {
         if names.is_empty() {
             return Ok(());
         }
-        let mut req = DeleteTopicsRequest::default();
-        req.timeout_ms = self.timeout_ms;
-        req.topics = names
-            .iter()
-            .map(|name| {
-                let mut entry = DeleteTopicState::default();
-                entry.name = Some(TopicName(StrBytes::from_string(name.clone())));
-                entry
-            })
-            .collect();
+        let timeout_ms = self.timeout_ms;
+        let expected = names.len();
 
         let _: DeleteTopicsResponse = self
-            .controller_call(
+            .controller_call_negotiated(
                 "DeleteTopics",
                 ApiKey::DeleteTopics,
                 6,
-                &req,
+                |version| {
+                    let mut req = DeleteTopicsRequest::default();
+                    req.timeout_ms = timeout_ms;
+                    if version >= 6 {
+                        req.topics = names
+                            .iter()
+                            .map(|name| {
+                                let mut entry = DeleteTopicState::default();
+                                entry.name = Some(TopicName(StrBytes::from_string(name.clone())));
+                                entry
+                            })
+                            .collect();
+                    } else {
+                        req.topic_names = names
+                            .iter()
+                            .map(|name| TopicName(StrBytes::from_string(name.clone())))
+                            .collect();
+                    }
+                    req
+                },
                 |r: &DeleteTopicsResponse| {
-                    r.responses
+                    if r.responses.len() < expected {
+                        return Err(Error::Missing("DeleteTopics result"));
+                    }
+                    Ok(r.responses
                         .iter()
                         .map(|t| t.error_code)
                         .find(|c| *c != 0)
-                        .unwrap_or(0)
+                        .unwrap_or(0))
                 },
             )
             .await?;
+
+        for name in names {
+            self.cluster.forget_topic(name);
+        }
         Ok(())
     }
 
@@ -295,30 +358,37 @@ impl<T: Transport> Admin<T> {
     /// # Errors
     /// If the controller rejects it.
     pub async fn create_partitions(&mut self, topic: &str, count: i32) -> Result<()> {
-        let mut entry = CreatePartitionsTopic::default();
-        entry.name = TopicName(StrBytes::from_string(topic.to_owned()));
-        entry.count = count;
-        // `None` lets the controller choose the replicas, which is what an
-        // operator wants unless they are placing them by hand.
-        entry.assignments = None;
-
-        let mut req = CreatePartitionsRequest::default();
-        req.timeout_ms = self.timeout_ms;
-        req.validate_only = false;
-        req.topics = vec![entry];
+        let timeout_ms = self.timeout_ms;
 
         let _: CreatePartitionsResponse = self
-            .controller_call(
+            .controller_call_negotiated(
                 "CreatePartitions",
                 ApiKey::CreatePartitions,
                 3,
-                &req,
+                |_version| {
+                    let mut entry = CreatePartitionsTopic::default();
+                    entry.name = TopicName(StrBytes::from_string(topic.to_owned()));
+                    entry.count = count;
+                    // `None` lets the controller choose the replicas, which is
+                    // what an operator wants unless they are placing them by
+                    // hand.
+                    entry.assignments = None;
+
+                    let mut req = CreatePartitionsRequest::default();
+                    req.timeout_ms = timeout_ms;
+                    req.validate_only = false;
+                    req.topics = vec![entry];
+                    req
+                },
                 |r: &CreatePartitionsResponse| {
-                    r.results
+                    if r.results.is_empty() {
+                        return Err(Error::Missing("CreatePartitions result"));
+                    }
+                    Ok(r.results
                         .iter()
                         .map(|t| t.error_code)
                         .find(|c| *c != 0)
-                        .unwrap_or(0)
+                        .unwrap_or(0))
                 },
             )
             .await?;
@@ -439,54 +509,115 @@ impl<T: Transport> Admin<T> {
             return Ok(out);
         }
 
-        let mut by_leader: BTreeMap<String, Vec<(barnabas_core::group::TopicPartition, i64)>> =
-            BTreeMap::new();
-        for (tp, offset) in before {
-            let addr = self.cluster.leader_addr(&tp.topic, tp.partition).await?;
-            by_leader
-                .entry(addr)
-                .or_default()
-                .push((tp.clone(), *offset));
-        }
+        let mut remaining: Vec<(barnabas_core::group::TopicPartition, i64)> = before.to_vec();
 
-        for (addr, group) in by_leader {
-            let mut topics: BTreeMap<String, Vec<DeleteRecordsPartition>> = BTreeMap::new();
-            for (tp, offset) in &group {
-                let mut entry = DeleteRecordsPartition::default();
-                entry.partition_index = tp.partition;
-                entry.offset = *offset;
-                topics.entry(tp.topic.clone()).or_default().push(entry);
-            }
-
-            let mut req = DeleteRecordsRequest::default();
-            req.timeout_ms = self.timeout_ms;
-            req.topics = topics
-                .into_iter()
-                .map(|(name, partitions)| {
-                    let mut topic = DeleteRecordsTopic::default();
-                    topic.name = TopicName(StrBytes::from_string(name));
-                    topic.partitions = partitions;
-                    topic
-                })
-                .collect();
-
-            let resp: DeleteRecordsResponse = self
-                .cluster
-                .call_at(&addr, ApiKey::DeleteRecords, 2, &req)
-                .await?;
-
-            for topic in &resp.topics {
-                for partition in &topic.partitions {
-                    check("DeleteRecords", partition.error_code)?;
-                    out.insert(
-                        barnabas_core::group::TopicPartition::new(
-                            topic.name.0.to_string(),
-                            partition.partition_index,
-                        ),
-                        partition.low_watermark,
-                    );
+        for attempt in 0..MAX_RETRIES {
+            let mut by_leader: BTreeMap<String, Vec<(barnabas_core::group::TopicPartition, i64)>> =
+                BTreeMap::new();
+            let mut no_leader: Option<Error> = None;
+            for (tp, offset) in &remaining {
+                match self.cluster.leader_addr(&tp.topic, tp.partition).await {
+                    Ok(addr) => by_leader
+                        .entry(addr)
+                        .or_default()
+                        .push((tp.clone(), *offset)),
+                    Err(e @ Error::NoLeader { .. }) => no_leader = Some(e),
+                    Err(e) => return Err(e),
                 }
             }
+
+            let mut retry: Vec<(barnabas_core::group::TopicPartition, i64)> = Vec::new();
+            let mut refresh: Vec<String> = Vec::new();
+
+            for (addr, group) in by_leader {
+                let mut topics: BTreeMap<String, Vec<DeleteRecordsPartition>> = BTreeMap::new();
+                for (tp, offset) in &group {
+                    let mut entry = DeleteRecordsPartition::default();
+                    entry.partition_index = tp.partition;
+                    entry.offset = *offset;
+                    topics.entry(tp.topic.clone()).or_default().push(entry);
+                }
+
+                let mut req = DeleteRecordsRequest::default();
+                req.timeout_ms = self.timeout_ms;
+                req.topics = topics
+                    .into_iter()
+                    .map(|(name, partitions)| {
+                        let mut topic = DeleteRecordsTopic::default();
+                        topic.name = TopicName(StrBytes::from_string(name));
+                        topic.partitions = partitions;
+                        topic
+                    })
+                    .collect();
+
+                let resp: DeleteRecordsResponse = self
+                    .cluster
+                    .call_at(&addr, ApiKey::DeleteRecords, 2, &req)
+                    .await?;
+
+                let mut seen = 0usize;
+                for topic in &resp.topics {
+                    for partition in &topic.partitions {
+                        seen += 1;
+                        let tp = barnabas_core::group::TopicPartition::new(
+                            topic.name.0.to_string(),
+                            partition.partition_index,
+                        );
+                        let code = ErrorCode(partition.error_code);
+                        if code.is_ok() {
+                            out.insert(tp, partition.low_watermark);
+                            continue;
+                        }
+                        if code.disposition() == Disposition::RefreshMetadata {
+                            self.cluster.invalidate(&tp.topic, tp.partition);
+                            refresh.push(tp.topic.clone());
+                            if let Some((_, off)) = group.iter().find(|(w, _)| *w == tp) {
+                                retry.push((tp, *off));
+                            }
+                            continue;
+                        }
+                        if code.disposition() == Disposition::Retry {
+                            if let Some((_, off)) = group.iter().find(|(w, _)| *w == tp) {
+                                retry.push((tp, *off));
+                            }
+                            continue;
+                        }
+                        check("DeleteRecords", partition.error_code)?;
+                    }
+                }
+                if seen < group.len() {
+                    return Err(Error::Missing("DeleteRecords partition result"));
+                }
+            }
+
+            if let Some(e) = no_leader {
+                if retry.is_empty() && attempt + 1 == MAX_RETRIES {
+                    return Err(e);
+                }
+                for (tp, offset) in &remaining {
+                    if !out.contains_key(tp) && !retry.iter().any(|(r, _)| r == tp) {
+                        retry.push((tp.clone(), *offset));
+                    }
+                }
+            }
+
+            if retry.is_empty() {
+                return Ok(out);
+            }
+            if attempt + 1 == MAX_RETRIES {
+                return Err(Error::Broker {
+                    op: "DeleteRecords",
+                    code: ErrorCode::NOT_LEADER_OR_FOLLOWER.0,
+                    disposition: Disposition::RefreshMetadata,
+                });
+            }
+            refresh.sort();
+            refresh.dedup();
+            for topic in refresh {
+                self.cluster.refresh_metadata(&topic).await?;
+            }
+            T::sleep(BACKOFF).await;
+            remaining = retry;
         }
         Ok(out)
     }

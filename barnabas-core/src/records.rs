@@ -32,6 +32,11 @@ use bytes::Bytes;
 
 use crate::{Error, Result};
 
+/// Default upper bound on decompressed record-batch bytes (100 MiB).
+///
+/// Guards against decompression bombs across gzip, snappy, lz4, and zstd.
+pub const DEFAULT_MAX_DECOMPRESSED: usize = crate::frame::DEFAULT_MAX_FRAME;
+
 /// Batch header layout (magic 2), by byte offset from the start of the batch.
 mod field {
     pub const BASE_OFFSET: usize = 0;
@@ -39,6 +44,7 @@ mod field {
     pub const MAGIC: usize = 16;
     pub const CRC: usize = 17;
     pub const ATTRIBUTES: usize = 21;
+    pub const LAST_OFFSET_DELTA: usize = 23;
     pub const BASE_TIMESTAMP: usize = 27;
     pub const PRODUCER_ID: usize = 43;
     pub const RECORD_COUNT: usize = 57;
@@ -71,6 +77,11 @@ pub struct LeanBatch {
     /// Retained so a record's key and value can be sliced from it on demand.
     buffer: Bytes,
     pub base_offset: i64,
+    /// Delta from `base_offset` to the last offset covered by this batch.
+    ///
+    /// Needed for compacted 0-record batches, which carry no records yet still
+    /// span `[base_offset ..= base_offset + last_offset_delta]`.
+    pub last_offset_delta: i32,
     pub producer_id: i64,
     pub transactional: bool,
     /// A control batch carries markers, not caller data. Batch-level in the
@@ -121,29 +132,45 @@ impl LeanBatch {
             return Ok(Vec::new());
         }
         let at = record.headers.0 as usize;
-        let end = at + record.headers.1 as usize;
+        let end = at
+            .checked_add(record.headers.1 as usize)
+            .ok_or_else(|| Error::Codec("header block overflow".to_owned()))?;
         let block = self
             .buffer
             .get(at..end)
             .ok_or_else(|| Error::Codec("header block".to_owned()))?;
 
-        let mut out = Vec::with_capacity(record.header_count as usize);
+        // Each header needs at least 2 bytes (key_len varint + value_len varint).
+        let cap = (record.header_count as usize).min(block.len() / 2);
+        let mut out = Vec::with_capacity(cap);
         let mut pos = 0usize;
         for _ in 0..record.header_count {
             let key_len = varint(block, &mut pos)
                 .ok_or_else(|| Error::Codec("header key length".to_owned()))?;
+            let key_len = usize::try_from(key_len)
+                .map_err(|_| Error::Codec("negative header key length".to_owned()))?;
+            let key_end = pos
+                .checked_add(key_len)
+                .filter(|&e| e <= block.len())
+                .ok_or_else(|| Error::Codec("header key overruns block".to_owned()))?;
             let key_at = at + pos;
-            let key_len = key_len.max(0) as usize;
-            pos += key_len;
+            pos = key_end;
 
             let value_len = varint(block, &mut pos)
                 .ok_or_else(|| Error::Codec("header value length".to_owned()))?;
-            let value = if value_len >= 0 {
-                let value_at = at + pos;
-                pos += value_len as usize;
-                Some(self.buffer.slice(value_at..value_at + value_len as usize))
-            } else {
+            let value = if value_len == -1 {
                 None
+            } else if value_len >= 0 {
+                let value_len = value_len as usize;
+                let value_end = pos
+                    .checked_add(value_len)
+                    .filter(|&e| e <= block.len())
+                    .ok_or_else(|| Error::Codec("header value overruns block".to_owned()))?;
+                let value_at = at + pos;
+                pos = value_end;
+                Some(self.buffer.slice(value_at..value_at + value_len))
+            } else {
+                return Err(Error::Codec("negative header value length".to_owned()));
             };
             out.push((self.buffer.slice(key_at..key_at + key_len), value));
         }
@@ -177,6 +204,10 @@ fn varint(buf: &[u8], pos: &mut usize) -> Option<i64> {
             return None;
         }
         let byte = *buf.get(*pos)?;
+        // A 10th byte (shift == 63) carries only bit 0 of a 64-bit integer.
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         *pos += 1;
         raw |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
@@ -199,36 +230,65 @@ fn i64_at(buf: &[u8], at: usize) -> Option<i64> {
     Some(i64::from_be_bytes(buf.get(at..at + 8)?.try_into().ok()?))
 }
 
-/// Decode every batch in `buffer`.
+/// Decode every batch in `buffer` using [`DEFAULT_MAX_DECOMPRESSED`].
 ///
-/// Returns `Ok(None)` when any batch is something this reader does not handle —
-/// compressed, not magic 2, or carrying record headers — so the caller can fall
-/// back to the full decoder. Returns `Err` only when the bytes are actually
-/// wrong, which is the same distinction the rest of this crate draws.
+/// Returns `Ok(None)` when any batch is not magic 2 so the caller can fall back
+/// to the full decoder. Returns `Err` when the bytes are corrupt or exceed the
+/// decompression limit.
 ///
 /// # Errors
-/// [`Error::Codec`] if a batch is truncated or fails its CRC.
+/// [`Error::Codec`] if a batch is malformed, exceeds the decompression limit,
+/// or fails its CRC.
 pub fn decode_lean(buffer: &Bytes) -> Result<Option<Vec<LeanBatch>>> {
+    decode_lean_with_limit(buffer, DEFAULT_MAX_DECOMPRESSED)
+}
+
+/// Decode every batch in `buffer`, capping decompressed batch payloads at
+/// `max_decompressed` bytes.
+///
+/// # Errors
+/// [`Error::Codec`] if a batch is malformed, exceeds `max_decompressed`, or
+/// fails its CRC.
+pub fn decode_lean_with_limit(
+    buffer: &Bytes,
+    max_decompressed: usize,
+) -> Result<Option<Vec<LeanBatch>>> {
+    // Keep strictly below `u32::MAX` so `u32::MAX` stays unambiguous as the
+    // absent-field sentinel in `LeanRecord`.
+    let limit = max_decompressed.min((u32::MAX as usize) - 1);
     let mut batches = Vec::new();
     let mut at = 0usize;
 
     while at < buffer.len() {
         // A fetch response is cut off at `max_bytes`, so a trailing partial
-        // batch is normal and means "stop", not "corrupt".
+        // header or partial batch is normal and means "stop", not "corrupt".
         let Some(length) = i32_at(buffer, at + field::LENGTH) else {
             break;
         };
-        let end = at + field::LENGTH + 4 + length.max(0) as usize;
-        if length <= 0 || end > buffer.len() {
+        let Ok(length_usize) = usize::try_from(length) else {
+            return Err(Error::Codec(format!("negative batch length: {length}")));
+        };
+        let Some(end) = at
+            .checked_add(field::LENGTH + 4)
+            .and_then(|x| x.checked_add(length_usize))
+        else {
+            return Err(Error::Codec("batch length overflow".to_owned()));
+        };
+        if end > buffer.len() {
             break;
         }
         let batch = &buffer[at..end];
-        if batch.len() < field::HEADER_LEN {
-            break;
-        }
 
-        if batch[field::MAGIC] != 2 {
+        // Check magic byte *before* magic-2 header length: a complete pre-magic-2
+        // message can legally be shorter than 61 bytes and must fall back cleanly.
+        if batch.len() > field::MAGIC && batch[field::MAGIC] != 2 {
             return Ok(None);
+        }
+        if batch.len() < field::HEADER_LEN {
+            return Err(Error::Codec(format!(
+                "record batch too short: {} bytes",
+                batch.len()
+            )));
         }
         let attributes = i16_at(batch, field::ATTRIBUTES)
             .ok_or_else(|| Error::Codec("batch attributes".to_owned()))?;
@@ -244,72 +304,110 @@ pub fn decode_lean(buffer: &Bytes) -> Result<Option<Vec<LeanBatch>>> {
 
         let base_offset = i64_at(batch, field::BASE_OFFSET)
             .ok_or_else(|| Error::Codec("base offset".to_owned()))?;
+        let last_offset_delta = i32_at(batch, field::LAST_OFFSET_DELTA)
+            .ok_or_else(|| Error::Codec("last offset delta".to_owned()))?;
         let base_timestamp = i64_at(batch, field::BASE_TIMESTAMP)
             .ok_or_else(|| Error::Codec("base timestamp".to_owned()))?;
         let producer_id = i64_at(batch, field::PRODUCER_ID)
             .ok_or_else(|| Error::Codec("producer id".to_owned()))?;
-        let count = i32_at(batch, field::RECORD_COUNT)
-            .ok_or_else(|| Error::Codec("record count".to_owned()))?
-            .max(0) as usize;
+        let raw_count = i32_at(batch, field::RECORD_COUNT)
+            .ok_or_else(|| Error::Codec("record count".to_owned()))?;
+        let count = usize::try_from(raw_count)
+            .map_err(|_| Error::Codec(format!("negative record count: {raw_count}")))?;
 
         // **The records section, however it arrived.** Uncompressed, it is a
         // slice of the response buffer and nothing is copied. Compressed, it is
-        // the decompressed bytes — one allocation per batch, which the codec
-        // requires and which `kafka_protocol` pays too. Everything below parses
-        // the same way either way, because ranges are relative to this and the
-        // batch holds it.
+        // the decompressed bytes — bounded by `limit` to stop decompression bombs.
         let body: Bytes = match attributes & 0x07 {
             0 => buffer.slice(at + field::HEADER_LEN..end),
-            codec => decompress(codec, &batch[field::HEADER_LEN..])?,
+            codec => decompress(codec, &batch[field::HEADER_LEN..], limit)?,
         };
+        if body.len() >= u32::MAX as usize {
+            return Err(Error::Codec(
+                "record batch body exceeds u32 range".to_owned(),
+            ));
+        }
 
-        let mut records = Vec::with_capacity(count);
+        // Minimum valid magic-2 record is 6 bytes (len + attr + ts + off + key + val + hdr = 7,
+        // conservatively cap initial reservation by `body.len() / 6` so a hostile
+        // `RECORD_COUNT = i32::MAX` cannot trigger an OOM allocation).
+        let mut records = Vec::with_capacity(count.min(body.len() / 6));
         let mut pos = 0usize;
         for _ in 0..count {
             let Some(len) = varint(&body, &mut pos) else {
                 return Err(Error::Codec("record length".to_owned()));
             };
-            let record_end = pos + len.max(0) as usize;
-            if record_end > body.len() {
-                return Err(Error::Codec("record overruns its batch".to_owned()));
-            }
+            let len_usize = usize::try_from(len)
+                .map_err(|_| Error::Codec(format!("negative record length: {len}")))?;
+            let record_end = pos
+                .checked_add(len_usize)
+                .filter(|&e| e <= body.len())
+                .ok_or_else(|| Error::Codec("record overruns its batch".to_owned()))?;
+            let rec_start = pos;
+            let rec = &body[rec_start..record_end];
+            let mut rpos = 0usize;
 
-            pos += 1; // per-record attributes, unused in the format
-            let timestamp_delta = varint(&body, &mut pos)
-                .ok_or_else(|| Error::Codec("timestamp delta".to_owned()))?;
+            if rec.is_empty() {
+                return Err(Error::Codec("record missing attributes byte".to_owned()));
+            }
+            rpos += 1; // per-record attributes, unused in the format
+
+            let timestamp_delta =
+                varint(rec, &mut rpos).ok_or_else(|| Error::Codec("timestamp delta".to_owned()))?;
             let offset_delta =
-                varint(&body, &mut pos).ok_or_else(|| Error::Codec("offset delta".to_owned()))?;
+                varint(rec, &mut rpos).ok_or_else(|| Error::Codec("offset delta".to_owned()))?;
+            let offset = base_offset
+                .checked_add(offset_delta)
+                .ok_or_else(|| Error::Codec("record offset overflow".to_owned()))?;
+            let timestamp = base_timestamp
+                .checked_add(timestamp_delta)
+                .ok_or_else(|| Error::Codec("record timestamp overflow".to_owned()))?;
 
             let key_len =
-                varint(&body, &mut pos).ok_or_else(|| Error::Codec("key length".to_owned()))?;
-            let key = if key_len >= 0 {
-                let range = (pos as u32, key_len as u32);
-                pos += key_len as usize;
+                varint(rec, &mut rpos).ok_or_else(|| Error::Codec("key length".to_owned()))?;
+            let key = if key_len == -1 {
+                (u32::MAX, 0)
+            } else if key_len >= 0 {
+                let klen = key_len as usize;
+                let kend = rpos
+                    .checked_add(klen)
+                    .filter(|&e| e <= rec.len())
+                    .ok_or_else(|| Error::Codec("record key overruns record".to_owned()))?;
+                let range = ((rec_start + rpos) as u32, klen as u32);
+                rpos = kend;
                 range
             } else {
-                (u32::MAX, 0)
+                return Err(Error::Codec(format!("negative key length: {key_len}")));
             };
 
             let value_len =
-                varint(&body, &mut pos).ok_or_else(|| Error::Codec("value length".to_owned()))?;
-            let value = if value_len >= 0 {
-                let range = (pos as u32, value_len as u32);
-                pos += value_len as usize;
+                varint(rec, &mut rpos).ok_or_else(|| Error::Codec("value length".to_owned()))?;
+            let value = if value_len == -1 {
+                (u32::MAX, 0)
+            } else if value_len >= 0 {
+                let vlen = value_len as usize;
+                let vend = rpos
+                    .checked_add(vlen)
+                    .filter(|&e| e <= rec.len())
+                    .ok_or_else(|| Error::Codec("record value overruns record".to_owned()))?;
+                let range = ((rec_start + rpos) as u32, vlen as u32);
+                rpos = vend;
                 range
             } else {
-                (u32::MAX, 0)
+                return Err(Error::Codec(format!("negative value length: {value_len}")));
             };
 
             // The header block is recorded, not parsed. See
             // [`LeanBatch::headers`].
-            let header_count = varint(&body, &mut pos)
-                .ok_or_else(|| Error::Codec("header count".to_owned()))?
-                .max(0) as u32;
-            let headers = (pos as u32, record_end.saturating_sub(pos) as u32);
+            let raw_header_count =
+                varint(rec, &mut rpos).ok_or_else(|| Error::Codec("header count".to_owned()))?;
+            let header_count = u32::try_from(raw_header_count)
+                .map_err(|_| Error::Codec(format!("invalid header count: {raw_header_count}")))?;
+            let headers = ((rec_start + rpos) as u32, (rec.len() - rpos) as u32);
 
             records.push(LeanRecord {
-                offset: base_offset + offset_delta,
-                timestamp: base_timestamp + timestamp_delta,
+                offset,
+                timestamp,
                 key,
                 value,
                 headers,
@@ -321,6 +419,7 @@ pub fn decode_lean(buffer: &Bytes) -> Result<Option<Vec<LeanBatch>>> {
         batches.push(LeanBatch {
             buffer: body,
             base_offset,
+            last_offset_delta,
             producer_id,
             transactional: attributes & 0x10 != 0,
             control: attributes & 0x20 != 0,
@@ -337,64 +436,94 @@ pub fn decode_lean(buffer: &Bytes) -> Result<Option<Vec<LeanBatch>>> {
 /// the header is absent, and so does this — some producers write it that way.
 const SNAPPY_MAGIC: &[u8; 16] = b"\x82SNAPPY\x00\x00\x00\x00\x01\x00\x00\x00\x01";
 
-fn snappy(compressed: &[u8]) -> Result<Vec<u8>> {
-    let raw = |bytes: &[u8]| {
-        snap::raw::Decoder::new()
-            .decompress_vec(bytes)
-            .map_err(|e| Error::Codec(format!("snappy: {e}")))
-    };
+fn snappy(compressed: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut dec = snap::raw::Decoder::new();
+    let decompress_into =
+        |dec: &mut snap::raw::Decoder, block: &[u8], out: &mut Vec<u8>| -> Result<()> {
+            let block_len = snap::raw::decompress_len(block)
+                .map_err(|e| Error::Codec(format!("snappy length: {e}")))?;
+            if block_len > limit.saturating_sub(out.len()) {
+                return Err(Error::Codec(format!(
+                    "snappy decompressed size exceeds {limit} byte limit"
+                )));
+            }
+            let start = out.len();
+            out.resize(start + block_len, 0);
+            let written = dec
+                .decompress(block, &mut out[start..])
+                .map_err(|e| Error::Codec(format!("snappy: {e}")))?;
+            out.truncate(start + written);
+            Ok(())
+        };
 
     if compressed.len() < SNAPPY_MAGIC.len() || &compressed[..SNAPPY_MAGIC.len()] != SNAPPY_MAGIC {
-        return raw(compressed);
+        let mut out = Vec::new();
+        decompress_into(&mut dec, compressed, &mut out)?;
+        return Ok(out);
     }
 
     let mut out = Vec::new();
     let mut at = SNAPPY_MAGIC.len();
     while at < compressed.len() {
+        let len_end = at
+            .checked_add(4)
+            .ok_or_else(|| Error::Codec("snappy block length overflow".to_owned()))?;
         let len = compressed
-            .get(at..at + 4)
+            .get(at..len_end)
             .and_then(|b| b.try_into().ok())
             .map(u32::from_be_bytes)
             .ok_or_else(|| Error::Codec("snappy block length".to_owned()))?
             as usize;
-        at += 4;
+        at = len_end;
+        let block_end = at
+            .checked_add(len)
+            .ok_or_else(|| Error::Codec("snappy block offset overflow".to_owned()))?;
         let block = compressed
-            .get(at..at + len)
+            .get(at..block_end)
             .ok_or_else(|| Error::Codec("snappy block overruns".to_owned()))?;
-        out.extend_from_slice(&raw(block)?);
-        at += len;
+        decompress_into(&mut dec, block, &mut out)?;
+        at = block_end;
     }
     Ok(out)
 }
 
-/// Decompress a batch's records section.
+fn read_bounded<R: std::io::Read>(reader: R, limit: usize, codec: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let cap = (limit as u64).saturating_add(1);
+    reader
+        .take(cap)
+        .read_to_end(&mut out)
+        .map_err(|e| Error::Codec(format!("{codec}: {e}")))?;
+    if out.len() > limit {
+        return Err(Error::Codec(format!(
+            "{codec} decompressed size exceeds {limit} byte limit"
+        )));
+    }
+    Ok(out)
+}
+
+/// Decompress a batch's records section, enforcing a strict byte limit.
 ///
 /// The four codecs Kafka defines. Each is already in the dependency tree via
 /// `kafka_protocol`, so supporting them here adds no crates — only the code to
 /// call them.
-fn decompress(codec: i16, compressed: &[u8]) -> Result<Bytes> {
-    use std::io::Read;
-
-    let mut out = Vec::new();
-    match codec {
-        1 => {
-            flate2::read::GzDecoder::new(compressed)
-                .read_to_end(&mut out)
-                .map_err(|e| Error::Codec(format!("gzip: {e}")))?;
-        }
-        2 => out = snappy(compressed)?,
+fn decompress(codec: i16, compressed: &[u8], limit: usize) -> Result<Bytes> {
+    let out = match codec {
+        1 => read_bounded(flate2::read::GzDecoder::new(compressed), limit, "gzip")?,
+        2 => snappy(compressed, limit)?,
         3 => {
-            lz4::Decoder::new(compressed)
-                .map_err(|e| Error::Codec(format!("lz4: {e}")))?
-                .read_to_end(&mut out)
-                .map_err(|e| Error::Codec(format!("lz4: {e}")))?;
+            let dec =
+                lz4::Decoder::new(compressed).map_err(|e| Error::Codec(format!("lz4: {e}")))?;
+            read_bounded(dec, limit, "lz4")?
         }
         4 => {
-            zstd::stream::copy_decode(compressed, &mut out)
+            let dec = zstd::stream::read::Decoder::new(compressed)
                 .map_err(|e| Error::Codec(format!("zstd: {e}")))?;
+            read_bounded(dec, limit, "zstd")?
         }
         other => return Err(Error::Codec(format!("unknown compression codec {other}"))),
-    }
+    };
     Ok(Bytes::from(out))
 }
 
@@ -407,8 +536,9 @@ fn decompress(codec: i16, compressed: &[u8]) -> Result<Bytes> {
 ///
 /// Returns the batches to hand the caller and the offset the next fetch should
 /// start from. As with the record-wise filter, the position advances past
-/// records that were dropped, so a partition of nothing but aborted data still
-/// makes progress.
+/// records that were dropped (including compacted 0-record batches), never
+/// advances past `last_stable_offset` under `ReadCommitted`, and never
+/// regresses below `fetch_offset`.
 #[must_use]
 pub fn filter_batches(
     batches: Vec<LeanBatch>,
@@ -429,8 +559,36 @@ pub fn filter_batches(
 
     for mut batch in batches {
         let Some(first) = batch.records.first().map(|r| r.offset) else {
+            // Compacted 0-record magic-2 batch: still spans
+            // `[base_offset ..= base_offset + last_offset_delta]`.
+            if read_committed && batch.base_offset >= last_stable_offset {
+                break;
+            }
+            while pending
+                .peek()
+                .is_some_and(|a| a.first_offset <= batch.base_offset)
+            {
+                let a = pending.next().expect("peeked");
+                aborted_producers.insert(a.producer_id);
+            }
+            if batch.last_offset_delta >= 0 {
+                let last = batch
+                    .base_offset
+                    .saturating_add(i64::from(batch.last_offset_delta));
+                let hit_lso = read_committed && last >= last_stable_offset;
+                let effective_last = if hit_lso {
+                    last_stable_offset.saturating_sub(1)
+                } else {
+                    last
+                };
+                next_offset = next_offset.max(effective_last.saturating_add(1));
+                if hit_lso {
+                    break;
+                }
+            }
             continue;
         };
+
         // Everything at or above the LSO is withheld, and so is everything
         // after it — the broker sends them in order.
         if read_committed && first >= last_stable_offset {
@@ -443,20 +601,35 @@ pub fn filter_batches(
         }
 
         let last = batch.records.last().map_or(first, |r| r.offset);
-        next_offset = last + 1;
+        let hit_lso = read_committed && last >= last_stable_offset;
+        let effective_last = if hit_lso {
+            last_stable_offset.saturating_sub(1)
+        } else {
+            last
+        };
+        next_offset = next_offset.max(effective_last.saturating_add(1));
 
         if batch.control {
             // The abort marker closes the range, so a later transaction from
             // the same producer is judged on its own.
             for record in &batch.records {
+                if read_committed && record.offset >= last_stable_offset {
+                    break;
+                }
                 if batch.control_type(record) == Some(CONTROL_ABORT) {
                     aborted_producers.remove(&batch.producer_id);
                 }
+            }
+            if hit_lso {
+                break;
             }
             continue;
         }
 
         if read_committed && batch.transactional && aborted_producers.contains(&batch.producer_id) {
+            if hit_lso {
+                break;
+            }
             continue;
         }
 
@@ -470,6 +643,9 @@ pub fn filter_batches(
         }
         if !batch.records.is_empty() {
             kept.push(batch);
+        }
+        if hit_lso {
+            break;
         }
     }
 
@@ -662,5 +838,244 @@ mod tests {
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0xff;
         assert!(decode_lean(&corrupt.freeze()).is_err());
+    }
+
+    /// Helper: build a valid-CRC magic-2 batch with arbitrary header fields and body.
+    fn craft_magic2_batch(
+        base_offset: i64,
+        attributes: i16,
+        last_offset_delta: i32,
+        base_timestamp: i64,
+        record_count: i32,
+        body: &[u8],
+    ) -> Bytes {
+        let mut buf = bytes::BytesMut::with_capacity(field::HEADER_LEN + body.len());
+        buf.extend_from_slice(&base_offset.to_be_bytes());
+        let batch_len = i32::try_from(field::HEADER_LEN - 12 + body.len()).unwrap();
+        buf.extend_from_slice(&batch_len.to_be_bytes());
+        buf.extend_from_slice(&0i32.to_be_bytes()); // partition_leader_epoch
+        buf.extend_from_slice(&[2u8]); // magic = 2
+        buf.extend_from_slice(&0u32.to_be_bytes()); // crc placeholder
+        buf.extend_from_slice(&attributes.to_be_bytes());
+        buf.extend_from_slice(&last_offset_delta.to_be_bytes());
+        buf.extend_from_slice(&base_timestamp.to_be_bytes());
+        buf.extend_from_slice(&base_timestamp.to_be_bytes()); // max_timestamp
+        buf.extend_from_slice(&7i64.to_be_bytes()); // producer_id
+        buf.extend_from_slice(&0i16.to_be_bytes()); // producer_epoch
+        buf.extend_from_slice(&0i32.to_be_bytes()); // base_sequence
+        buf.extend_from_slice(&record_count.to_be_bytes());
+        buf.extend_from_slice(body);
+        let crc = crc32c::crc32c(&buf[field::CRC_FROM..]);
+        buf[field::CRC..field::CRC + 4].copy_from_slice(&crc.to_be_bytes());
+        buf.freeze()
+    }
+
+    fn encode_varint_i64(mut v: i64, out: &mut Vec<u8>) {
+        let mut z = ((v << 1) ^ (v >> 63)) as u64;
+        loop {
+            let mut b = (z & 0x7f) as u8;
+            z >>= 7;
+            if z != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if z == 0 {
+                break;
+            }
+        }
+        let _ = &mut v;
+    }
+
+    /// Regression test (#8a): a batch straddling `last_stable_offset` must NOT
+    /// advance `next_offset` past `last_stable_offset`.
+    #[test]
+    fn filter_batches_does_not_advance_past_lso() {
+        let encoded = encode(
+            &[
+                record(10, None, Some(b"a")),
+                record(11, None, Some(b"b")),
+                record(12, None, Some(b"c")),
+            ],
+            Compression::None,
+        );
+        let batches = decode_lean(&encoded).unwrap().unwrap();
+        let (kept, next) =
+            filter_batches(batches, &[], 11, crate::IsolationLevel::ReadCommitted, 10);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].records.len(), 1);
+        assert_eq!(kept[0].records[0].offset, 10);
+        assert_eq!(next, 11, "next_offset must stop at LSO");
+    }
+
+    /// Regression test (#8b): a batch ending below `fetch_offset` must never
+    /// regress `next_offset` backwards.
+    #[test]
+    fn filter_batches_never_regresses_below_fetch_offset() {
+        let encoded = encode(
+            &[record(5, None, Some(b"a")), record(6, None, Some(b"b"))],
+            Compression::None,
+        );
+        let batches = decode_lean(&encoded).unwrap().unwrap();
+        let (kept, next) =
+            filter_batches(batches, &[], 20, crate::IsolationLevel::ReadCommitted, 10);
+        assert!(kept.is_empty());
+        assert_eq!(next, 10);
+    }
+
+    /// Regression test (#23): a compacted 0-record magic-2 batch must still
+    /// advance `next_offset` using `base_offset + last_offset_delta + 1`.
+    #[test]
+    fn compacted_empty_batch_advances_next_offset() {
+        let raw = craft_magic2_batch(10, 0, 3, 1_000, 0, &[]);
+        let batches = decode_lean(&raw).unwrap().unwrap();
+        assert_eq!(batches.len(), 1);
+        let (kept, next) =
+            filter_batches(batches, &[], 20, crate::IsolationLevel::ReadCommitted, 10);
+        assert!(kept.is_empty());
+        assert_eq!(next, 14, "compacted empty batch must advance past delta");
+    }
+
+    /// Regression test (#12): a short pre-magic-2 batch (< 61 bytes) must return
+    /// `Ok(None)` so the caller falls back, rather than breaking and stalling.
+    #[test]
+    fn short_pre_magic2_batch_falls_back_instead_of_stalling() {
+        // 30-byte complete v1 message: base_offset(8) + len(4, =18) + crc(4) + magic(1, =1) + rest(13)
+        let mut buf = bytes::BytesMut::new();
+        buf.extend_from_slice(&0i64.to_be_bytes());
+        buf.extend_from_slice(&18i32.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&[1u8]); // magic = 1
+        buf.extend_from_slice(&[0u8; 13]);
+        assert!(
+            decode_lean(&buf.freeze()).unwrap().is_none(),
+            "magic 1 batch shorter than 61 bytes must return Ok(None) for fallback"
+        );
+    }
+
+    /// Regression test (#10): hostile magic-2 batches with huge record counts,
+    /// negative lengths, OOB key/value/header lengths, or offset overflow must
+    /// return `Err(Error::Codec)` without panicking or OOMing.
+    #[test]
+    fn hostile_magic2_batches_return_codec_error_without_panic_or_oom() {
+        // (i) RECORD_COUNT = i32::MAX with empty body -> must not OOM
+        let bomb_count = craft_magic2_batch(0, 0, 0, 0, i32::MAX, &[]);
+        assert!(decode_lean(&bomb_count).is_err());
+
+        // (ii) Negative batch length -> Err, not silent break
+        let mut neg_len = bytes::BytesMut::new();
+        neg_len.extend_from_slice(&0i64.to_be_bytes());
+        neg_len.extend_from_slice(&(-1i32).to_be_bytes());
+        neg_len.extend_from_slice(&[0u8; 64]);
+        assert!(decode_lean(&neg_len.freeze()).is_err());
+
+        // (iii) Negative record length -> Err
+        let mut body = Vec::new();
+        encode_varint_i64(-1, &mut body);
+        let neg_rec = craft_magic2_batch(0, 0, 0, 0, 1, &body);
+        assert!(decode_lean(&neg_rec).is_err());
+
+        // (iv) key_len extending past record_end -> Err
+        let mut body = Vec::new();
+        let mut rec = Vec::new();
+        rec.push(0); // attributes
+        encode_varint_i64(0, &mut rec); // ts delta
+        encode_varint_i64(0, &mut rec); // off delta
+        encode_varint_i64(500, &mut rec); // key_len > rec len!
+        encode_varint_i64(rec.len() as i64, &mut body);
+        body.extend_from_slice(&rec);
+        let oob_key = craft_magic2_batch(0, 0, 0, 0, 1, &body);
+        assert!(decode_lean(&oob_key).is_err());
+
+        // (v) base_offset + offset_delta overflow -> Err
+        let mut body = Vec::new();
+        let mut rec = Vec::new();
+        rec.push(0);
+        encode_varint_i64(0, &mut rec);
+        encode_varint_i64(1, &mut rec); // offset_delta = 1
+        encode_varint_i64(-1, &mut rec); // null key
+        encode_varint_i64(-1, &mut rec); // null value
+        encode_varint_i64(0, &mut rec); // 0 headers
+        encode_varint_i64(rec.len() as i64, &mut body);
+        body.extend_from_slice(&rec);
+        let overflow_off = craft_magic2_batch(i64::MAX, 0, 1, 0, 1, &body);
+        assert!(decode_lean(&overflow_off).is_err());
+
+        // (vi) Hostile header_count = i32::MAX and OOB header value_len in headers()
+        let mut body = Vec::new();
+        let mut rec = Vec::new();
+        rec.push(0);
+        encode_varint_i64(0, &mut rec);
+        encode_varint_i64(0, &mut rec);
+        encode_varint_i64(-1, &mut rec);
+        encode_varint_i64(-1, &mut rec);
+        encode_varint_i64(i32::MAX as i64, &mut rec); // header_count = i32::MAX
+        encode_varint_i64(rec.len() as i64, &mut body);
+        body.extend_from_slice(&rec);
+        let hdr_bomb = craft_magic2_batch(0, 0, 0, 0, 1, &body);
+        if let Ok(Some(batches)) = decode_lean(&hdr_bomb) {
+            assert!(batches[0].headers(&batches[0].records[0]).is_err());
+        }
+
+        // (vii) Header with value_len extending past header block -> must return Err, not panic
+        let mut body = Vec::new();
+        let mut rec = Vec::new();
+        rec.push(0);
+        encode_varint_i64(0, &mut rec);
+        encode_varint_i64(0, &mut rec);
+        encode_varint_i64(-1, &mut rec);
+        encode_varint_i64(-1, &mut rec);
+        encode_varint_i64(1, &mut rec); // 1 header
+        encode_varint_i64(1, &mut rec); // key len = 1
+        rec.push(b'k');
+        encode_varint_i64(999, &mut rec); // value_len OOB!
+        encode_varint_i64(rec.len() as i64, &mut body);
+        body.extend_from_slice(&rec);
+        let hdr_oob = craft_magic2_batch(0, 0, 0, 0, 1, &body);
+        if let Ok(Some(batches)) = decode_lean(&hdr_oob) {
+            assert!(batches[0].headers(&batches[0].records[0]).is_err());
+        }
+
+        // (viii) Over-range 10th varint byte (> 1) -> None
+        let bad_varint = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut pos = 0;
+        assert!(varint(&bad_varint, &mut pos).is_none());
+    }
+
+    /// Regression test (#11): raw snappy header claiming 2 GiB must be rejected
+    /// before allocating, and all 4 codecs must obey `decode_lean_with_limit`.
+    #[test]
+    fn decompression_bombs_are_rejected_across_all_codecs() {
+        // Raw snappy varint length = 0x80_00_00_00 (2 GiB) -> [0x80, 0x80, 0x80, 0x80, 0x08]
+        let fake_snappy = [0x80u8, 0x80, 0x80, 0x80, 0x08];
+        let raw = craft_magic2_batch(0, 2, 0, 0, 1, &fake_snappy);
+        assert!(decode_lean(&raw).is_err());
+
+        // Xerial snappy block with overflowing length (u32::MAX)
+        let mut bad_xerial = Vec::from(&SNAPPY_MAGIC[..]);
+        bad_xerial.extend_from_slice(&u32::MAX.to_be_bytes());
+        let xerial_raw = craft_magic2_batch(0, 2, 0, 0, 1, &bad_xerial);
+        assert!(decode_lean(&xerial_raw).is_err());
+
+        // Highly compressible payload exceeding a small custom limit across all 4 codecs.
+        let zeros = vec![0u8; 64 * 1024];
+        let big = [record(0, None, Some(&zeros))];
+        for codec in [
+            Compression::Gzip,
+            Compression::Snappy,
+            Compression::Lz4,
+            Compression::Zstd,
+        ] {
+            let encoded = encode(&big, codec);
+            assert!(
+                decode_lean_with_limit(&encoded, 4096).is_err(),
+                "{codec:?} exceeded limit without error"
+            );
+            assert!(
+                decode_lean_with_limit(&encoded, 128 * 1024)
+                    .unwrap()
+                    .is_some(),
+                "{codec:?} should succeed within limit"
+            );
+        }
     }
 }
