@@ -124,6 +124,8 @@ impl ErrorCode {
     pub const COORDINATOR_LOAD_IN_PROGRESS: Self = Self(14);
     pub const COORDINATOR_NOT_AVAILABLE: Self = Self(15);
     pub const NOT_COORDINATOR: Self = Self(16);
+    pub const NOT_ENOUGH_REPLICAS: Self = Self(19);
+    pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: Self = Self(20);
     pub const OUT_OF_ORDER_SEQUENCE_NUMBER: Self = Self(45);
     pub const DUPLICATE_SEQUENCE_NUMBER: Self = Self(46);
     pub const INVALID_PRODUCER_EPOCH: Self = Self(47);
@@ -131,11 +133,27 @@ impl ErrorCode {
     /// second transaction immediately after ending the first hits this every
     /// time — found while writing P1's broker tests.
     pub const CONCURRENT_TRANSACTIONS: Self = Self(51);
+    pub const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: Self = Self(53);
+    pub const FENCED_LEADER_EPOCH: Self = Self(74);
+    pub const UNKNOWN_LEADER_EPOCH: Self = Self(75);
     pub const PRODUCER_FENCED: Self = Self(90);
 
     #[must_use]
     pub fn is_ok(self) -> bool {
         self == Self::NONE
+    }
+
+    /// Whether this error code means the producer itself has been fenced or
+    /// invalidated (as opposed to a consumer-group fencing error such as
+    /// `ILLEGAL_GENERATION` on `TxnOffsetCommit`).
+    #[must_use]
+    pub fn is_producer_fencing(self) -> bool {
+        matches!(
+            self,
+            Self::PRODUCER_FENCED
+                | Self::INVALID_PRODUCER_EPOCH
+                | Self::TRANSACTIONAL_ID_AUTHORIZATION_FAILED
+        )
     }
 
     /// How to react.
@@ -150,12 +168,17 @@ impl ErrorCode {
             Self::NONE => Disposition::Ok,
             Self::LEADER_NOT_AVAILABLE
             | Self::NOT_LEADER_OR_FOLLOWER
-            | Self::UNKNOWN_TOPIC_OR_PARTITION => Disposition::RefreshMetadata,
+            | Self::UNKNOWN_TOPIC_OR_PARTITION
+            | Self::FENCED_LEADER_EPOCH
+            | Self::UNKNOWN_LEADER_EPOCH => Disposition::RefreshMetadata,
             Self::COORDINATOR_LOAD_IN_PROGRESS | Self::COORDINATOR_NOT_AVAILABLE => {
                 Disposition::Retry
             }
             Self::NOT_COORDINATOR => Disposition::FindCoordinator,
-            Self::REQUEST_TIMED_OUT | Self::CONCURRENT_TRANSACTIONS => Disposition::Retry,
+            Self::REQUEST_TIMED_OUT
+            | Self::CONCURRENT_TRANSACTIONS
+            | Self::NOT_ENOUGH_REPLICAS
+            | Self::NOT_ENOUGH_REPLICAS_AFTER_APPEND => Disposition::Retry,
             _ => Disposition::Fatal,
         }
     }
@@ -234,5 +257,15 @@ mod tests {
     #[test]
     fn unknown_codes_are_fatal() {
         assert_eq!(ErrorCode(9999).disposition(), Disposition::Fatal);
+    }
+
+    /// Regression test (#19): routine retriable cluster/epoch codes must not
+    /// be classified as Fatal (which would fence healthy producers).
+    #[test]
+    fn replica_and_leader_epoch_codes_have_correct_disposition() {
+        assert_eq!(ErrorCode(19).disposition(), Disposition::Retry);
+        assert_eq!(ErrorCode(20).disposition(), Disposition::Retry);
+        assert_eq!(ErrorCode(74).disposition(), Disposition::RefreshMetadata);
+        assert_eq!(ErrorCode(75).disposition(), Disposition::RefreshMetadata);
     }
 }

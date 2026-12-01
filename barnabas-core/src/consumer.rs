@@ -151,7 +151,9 @@ pub fn filter(
                 || (read_committed && r.offset >= last_stable_offset)
         })
     {
-        let next_offset = records.last().map_or(fetch_offset, |r| r.offset + 1);
+        let next_offset = records.last().map_or(fetch_offset, |r| {
+            fetch_offset.max(r.offset.saturating_add(1))
+        });
         return Fetched {
             records,
             next_offset,
@@ -170,7 +172,7 @@ pub fn filter(
 
         // Progress is recorded for every record the broker sent, whether or not
         // the caller gets to see it. See `Fetched::next_offset`.
-        next_offset = record.offset + 1;
+        next_offset = next_offset.max(record.offset.saturating_add(1));
 
         // Rule 4, first half: a transaction becomes aborted at its first
         // offset. Done before the `fetch_offset` skip below, so a transaction
@@ -455,5 +457,15 @@ mod tests {
         let out = filter(Vec::new(), &[], 5, IsolationLevel::ReadCommitted, 5);
         assert!(out.records.is_empty());
         assert_eq!(out.next_offset, 5);
+    }
+
+    /// Regression test (#8b): a batch ending below `fetch_offset` must never
+    /// move `next_offset` backwards into a duplicate loop.
+    #[test]
+    fn records_ending_below_fetch_offset_never_regress_position() {
+        let recs = vec![record(5, -1, false), record(6, -1, false)];
+        let out = filter(recs, &[], 20, IsolationLevel::ReadCommitted, 10);
+        assert!(out.records.is_empty());
+        assert_eq!(out.next_offset, 10);
     }
 }

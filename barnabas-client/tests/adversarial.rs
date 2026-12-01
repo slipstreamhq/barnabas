@@ -12,9 +12,12 @@
 
 mod sim;
 
+use std::future::Future;
+
 use barnabas_client::{Producer, ProducerRecord};
+use bytes::Bytes;
 use kafka_protocol::messages::ApiKey;
-use sim::{drive, journal, start, Fault, Sim};
+use sim::{drive, journal, start, Fault, Hang, Sim};
 
 const BOOTSTRAP: &str = "broker-1:9092";
 
@@ -751,4 +754,996 @@ fn metadata_request() -> kafka_protocol::messages::MetadataRequest {
     let mut req = kafka_protocol::messages::MetadataRequest::default();
     req.topics = Some(vec![]);
     req
+}
+
+/// Regression test (#16): `SASL/PLAIN` must be refused before any socket opens
+/// when `Transport::is_encrypted()` is false.
+#[test]
+fn plain_sasl_is_refused_over_unencrypted_transport() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let err = barnabas_client::Cluster::connect_with_credentials(
+            Sim,
+            &bootstrap(),
+            "sim",
+            Some(barnabas_client::Credentials::plain("alice", "secret")),
+        )
+        .await
+        .err()
+        .expect("SASL/PLAIN on plaintext transport must be refused");
+
+        assert!(
+            matches!(err, barnabas_client::Error::Sasl(_)),
+            "expected Sasl error, got: {err}"
+        );
+        let j = journal();
+        assert!(
+            j.requests.is_empty(),
+            "refusal must happen before sending any request, saw {:?}",
+            j.requests
+        );
+    });
+}
+
+/// Regression test (#16): `SASL/PLAIN` is allowed when `Transport::is_encrypted()`
+/// returns `true`.
+#[test]
+fn plain_sasl_succeeds_over_encrypted_transport() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let _cluster = barnabas_client::Cluster::connect_with_credentials(
+            sim::EncryptedSim,
+            &bootstrap(),
+            "sim",
+            Some(barnabas_client::Credentials::plain("alice", "secret")),
+        )
+        .await
+        .expect("SASL/PLAIN on encrypted transport must succeed");
+
+        let j = journal();
+        assert_eq!(j.count(ApiKey::SaslHandshake), 1);
+        assert_eq!(j.count(ApiKey::SaslAuthenticate), 1);
+    });
+}
+
+/// Regression test (#13): `ConsumerBuilder::credentials` must authenticate the
+/// bootstrap connection itself (not only later broker connections).
+#[test]
+fn consumer_builder_authenticates_bootstrap_connection() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let _consumer = barnabas_client::Consumer::<Sim>::builder(Sim)
+            .bootstrap([BOOTSTRAP])
+            .client_id("sim")
+            .credentials(barnabas_client::Credentials::scram_sha256(
+                "alice", "secret",
+            ))
+            .build()
+            .await
+            .expect("SCRAM bootstrap auth must succeed");
+
+        let j = journal();
+        assert_eq!(j.count(ApiKey::ApiVersions), 1);
+        assert_eq!(j.count(ApiKey::SaslHandshake), 1);
+        assert_eq!(j.count(ApiKey::SaslAuthenticate), 2);
+    });
+}
+
+// ── Phase 2 client safety regressions (TDD) ──────────────────────────────────
+
+/// Regression test (#2): `commit_transaction` must flush staged and pending
+/// records BEFORE sending `EndTxn(true)`.
+#[test]
+fn commit_transaction_flushes_staged_and_pending_before_end_txn() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.set_linger(std::time::Duration::from_secs(60));
+        producer.set_batch_size(1024 * 1024);
+        producer.begin_transaction().expect("begin");
+
+        // One staged record (via produce_to), one pending batch (via enqueue).
+        producer
+            .produce_to(
+                "t",
+                0,
+                ProducerRecord::new(None, Some(Bytes::from_static(b"staged"))),
+            )
+            .await
+            .expect("produce_to");
+        producer
+            .enqueue("t", 1, &records(1))
+            .await
+            .expect("enqueue");
+        assert_eq!(producer.queued(), 2);
+
+        producer.commit_transaction().await.expect("commit");
+        assert_eq!(producer.queued(), 0);
+
+        let j = journal();
+        assert_eq!(
+            j.produced.len(),
+            2,
+            "both batches must be persisted before commit"
+        );
+        let last_produce = j
+            .requests
+            .iter()
+            .rposition(|a| *a == ApiKey::Produce)
+            .expect("Produce sent");
+        let end_txn = j
+            .requests
+            .iter()
+            .position(|a| *a == ApiKey::EndTxn)
+            .expect("EndTxn sent");
+        assert!(
+            last_produce < end_txn,
+            "Produce must precede EndTxn(true): {:?}",
+            j.requests
+        );
+    });
+}
+
+/// Regression test (#2): `abort_transaction` must drop staged and unsent
+/// pending records so they never leak into the next transaction, and sequences
+/// must stay contiguous with no gap.
+#[test]
+fn abort_transaction_drops_staged_and_pending_without_leaking_to_next_txn() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.set_linger(std::time::Duration::from_secs(60));
+        producer.set_batch_size(1024 * 1024);
+
+        producer.begin_transaction().expect("begin 1");
+        producer
+            .produce_to(
+                "t",
+                0,
+                ProducerRecord::new(None, Some(Bytes::from_static(b"aborted-staged"))),
+            )
+            .await
+            .expect("produce_to");
+        producer
+            .enqueue("t", 0, &records(2))
+            .await
+            .expect("enqueue");
+        assert_eq!(producer.queued(), 2);
+
+        producer.abort_transaction().await.expect("abort");
+        assert_eq!(producer.queued(), 0, "abort must clear staged and pending");
+
+        // Transaction 2 must succeed cleanly and produce ONLY its own batch.
+        producer.begin_transaction().expect("begin 2");
+        producer
+            .send("t", 0, &records(1))
+            .await
+            .expect("send txn 2");
+        producer.commit_transaction().await.expect("commit 2");
+
+        let j = journal();
+        assert_eq!(
+            j.produced,
+            vec![(0, 0, 1)],
+            "aborted staged/pending batches must not leak into txn 2"
+        );
+    });
+}
+
+/// Regression test (#2): when `flush()` fails after putting a batch on the wire
+/// (ambiguous broker state), `abort_transaction()` clears pending, runs
+/// `EndTxn(false)`, and bumps epoch so the next transaction does not fail with
+/// `OUT_OF_ORDER_SEQUENCE_NUMBER`.
+#[test]
+fn abort_transaction_after_attempted_failure_bumps_epoch_and_recovers() {
+    sim::start_with(
+        Vec::new(),
+        Vec::new(),
+        vec![Hang {
+            api: ApiKey::Produce,
+            times: 1,
+        }],
+    );
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin 1");
+        producer
+            .enqueue("t", 0, &records(2))
+            .await
+            .expect("enqueue");
+        let err = producer.flush().await.expect_err("hung produce times out");
+        assert!(matches!(err, barnabas_client::Error::Timeout { .. }));
+        assert_eq!(producer.queued(), 1);
+
+        let epoch_before = producer.identity().expect("id").epoch;
+        producer.abort_transaction().await.expect("abort");
+        assert_eq!(producer.queued(), 0);
+        assert!(
+            producer.identity().expect("id").epoch > epoch_before,
+            "epoch must bump after aborting attempted batches"
+        );
+
+        producer.begin_transaction().expect("begin 2");
+        producer
+            .send("t", 0, &records(1))
+            .await
+            .expect("send txn 2");
+        producer.commit_transaction().await.expect("commit 2");
+
+        let j = journal();
+        assert_eq!(j.produced, vec![(0, 0, 1)]);
+    });
+}
+
+/// Regression test (#2): producing outside an open transaction on a
+/// transactional producer must fail immediately without staging anything.
+#[test]
+fn produce_outside_transaction_is_rejected_immediately() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.set_linger(std::time::Duration::from_secs(60));
+        let err = producer
+            .produce_to(
+                "t",
+                0,
+                ProducerRecord::new(None, Some(Bytes::from_static(b"orphan"))),
+            )
+            .await
+            .expect_err("must reject outside transaction");
+        assert!(matches!(
+            err,
+            barnabas_client::Error::Producer(barnabas_core::producer::ProducerError::NoTransaction)
+        ));
+        assert_eq!(producer.queued(), 0);
+    });
+}
+
+/// Regression test (#3): if `AddPartitionsToTxn` fails while draining staged
+/// records, those staged records must remain in `staged` rather than being lost.
+#[test]
+fn staged_records_are_not_lost_when_enrollment_fails() {
+    sim::start(vec![Fault {
+        api: ApiKey::AddPartitionsToTxn,
+        code: 29, // TOPIC_AUTHORIZATION_FAILED (non-retriable)
+        times: 1,
+        after: 0,
+    }]);
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.set_linger(std::time::Duration::from_secs(60));
+        producer.set_batch_size(1024 * 1024);
+        producer.begin_transaction().expect("begin");
+        producer
+            .produce_to(
+                "t",
+                0,
+                ProducerRecord::new(None, Some(Bytes::from_static(b"keep-me"))),
+            )
+            .await
+            .expect("stage");
+        assert_eq!(producer.queued(), 1);
+
+        let _ = producer
+            .flush()
+            .await
+            .expect_err("enrollment fault fails flush");
+        assert_eq!(
+            producer.queued(),
+            1,
+            "staged batch must not be dropped when enrollment fails"
+        );
+    });
+}
+
+/// Regression test (#7 §D.1 / #27): `produce()` advances `round_robin` for null
+/// keys across partitions, and `send_ready()` only flushes ready partitions
+/// instead of draining all other partial staged partitions.
+#[test]
+fn produce_round_robins_null_keys_and_send_ready_keeps_partial_siblings_staged() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let mut producer = Producer::idempotent(Sim, &bootstrap(), "sim")
+            .await
+            .expect("idempotent");
+        producer.set_linger(std::time::Duration::from_secs(60));
+        producer.set_batch_size(40);
+
+        // Four null-keyed small records (16 + 4 = 20 bytes each < 40).
+        // Must spread across partitions 0, 1, 2, 3!
+        for _ in 0..4 {
+            producer
+                .produce(
+                    "t",
+                    ProducerRecord::new(None, Some(Bytes::from_static(b"abcd"))),
+                )
+                .await
+                .expect("produce");
+        }
+        assert_eq!(
+            producer.queued(),
+            4,
+            "4 null-keyed records must spread across 4 partitions, not all pile onto p0"
+        );
+
+        // Pushing a 2nd record to p0 hits batch_size (40 >= 40) and must flush
+        // ONLY p0, leaving partitions 1, 2, 3 still staged!
+        producer
+            .produce(
+                "t",
+                ProducerRecord::new(None, Some(Bytes::from_static(b"efgh"))),
+            )
+            .await
+            .expect("produce 5th");
+        assert_eq!(
+            producer.queued(),
+            3,
+            "send_ready must leave the 3 partial sibling partitions staged"
+        );
+
+        let j = journal();
+        assert_eq!(
+            j.produced,
+            vec![(0, 0, 2)],
+            "only partition 0 should have flushed"
+        );
+    });
+}
+
+/// Regression test (#4 & #5): ambiguous transport drop after broker persists
+/// batch -> retry receives `DUPLICATE_SEQUENCE_NUMBER` (46), treats it as
+/// already persisted (no fence, no duplicate), and finishes the window.
+#[test]
+fn mid_window_disconnect_with_persisted_batch_recovers_via_duplicate_sequence() {
+    sim::start(Vec::new());
+    sim::set_drop_after_persist(1);
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        for _ in 0..3 {
+            producer
+                .enqueue("t", 0, &records(2))
+                .await
+                .expect("enqueue");
+        }
+        let written = producer
+            .flush()
+            .await
+            .expect("flush must recover via dedup");
+        assert_eq!(written.len(), 3);
+        assert!(!matches!(producer.state(), barnabas_core::TxnState::Fatal));
+
+        let j = journal();
+        assert_eq!(
+            j.produced,
+            vec![(0, 0, 2), (0, 2, 2), (0, 4, 2)],
+            "each batch must land exactly once in sequence"
+        );
+    });
+}
+
+/// Regression test (#5): `DUPLICATE_SEQUENCE_NUMBER` (46) on a first-ever
+/// attempt (never retried) is real corruption and MUST fence the producer.
+#[test]
+fn duplicate_sequence_on_first_attempt_still_fences() {
+    sim::start(vec![Fault {
+        api: ApiKey::Produce,
+        code: 46, // DUPLICATE_SEQUENCE_NUMBER
+        times: 1,
+        after: 0,
+    }]);
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue");
+        let err = producer
+            .flush()
+            .await
+            .expect_err("first-attempt duplicate seq must fence");
+        assert!(matches!(
+            err,
+            barnabas_client::Error::Broker {
+                code: 46,
+                disposition: barnabas_core::Disposition::Fatal,
+                ..
+            }
+        ));
+        assert!(matches!(producer.state(), barnabas_core::TxnState::Fatal));
+    });
+}
+
+/// Regression test (#5): producer fencing (`PRODUCER_FENCED`) in a later round
+/// of a window MUST NOT be masked behind an earlier round's error.
+#[test]
+fn fencing_after_earlier_round_error_is_not_masked() {
+    sim::start(vec![
+        Fault {
+            api: ApiKey::Produce,
+            code: 6, // NOT_LEADER_OR_FOLLOWER on round 0
+            times: 1,
+            after: 0,
+        },
+        Fault {
+            api: ApiKey::Produce,
+            code: 47, // PRODUCER_FENCED on round 1
+            times: 1,
+            after: 0,
+        },
+    ]);
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue 0");
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue 1");
+        let err = producer
+            .flush()
+            .await
+            .expect_err("PRODUCER_FENCED must never be masked");
+        assert!(matches!(
+            err,
+            barnabas_client::Error::Broker { code: 47, .. }
+        ));
+        assert!(matches!(producer.state(), barnabas_core::TxnState::Fatal));
+    });
+}
+
+/// Regression test (#5): omitting a sent partition from `ProduceResponse` must
+/// fail with a codec error rather than silently stalling or dropping the batch.
+#[test]
+fn missing_partition_in_produce_response_fails_with_codec_error() {
+    sim::start(Vec::new());
+    sim::set_omit_produce_partition(true);
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        producer
+            .enqueue("t", 0, &records(1))
+            .await
+            .expect("enqueue");
+        let err = producer
+            .flush()
+            .await
+            .expect_err("missing partition response must error");
+        assert!(
+            matches!(
+                err,
+                barnabas_client::Error::Core(barnabas_core::Error::Codec(_))
+            ),
+            "expected Codec error, got: {err}"
+        );
+    });
+}
+
+/// Regression test (#6b/#6c): dropping a future mid-call (after request write,
+/// before response read) must evict the poisoned socket so subsequent calls
+/// open a clean connection instead of reading a stale response.
+#[test]
+fn dropped_future_mid_call_evicts_poisoned_connection() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let armed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let transport = sim::YieldOnReadSim {
+            armed: std::rc::Rc::clone(&armed),
+        };
+        let mut cluster = barnabas_client::Cluster::connect(transport, &bootstrap(), "sim")
+            .await
+            .expect("cluster");
+        assert_eq!(cluster.connection_count(), 1);
+
+        // Arm the yield on read and poll a Metadata call ONCE, then drop it!
+        armed.set(true);
+        {
+            let mut fut = Box::pin(cluster.refresh_metadata("t"));
+            let waker = futures_lite::future::block_on(std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(cx.waker().clone())
+            }));
+            let mut cx = std::task::Context::from_waker(&waker);
+            let poll = fut.as_mut().poll(&mut cx);
+            assert!(poll.is_pending(), "must suspend mid-read before drop");
+            // Drop `fut` here — connection was in flight!
+        }
+
+        assert_eq!(
+            cluster.connection_count(),
+            0,
+            "poisoned connection must have been evicted on future drop"
+        );
+        // Subsequent call must cleanly reconnect and succeed (not ConnectionBusy or stale reply).
+        cluster
+            .refresh_metadata("t")
+            .await
+            .expect("subsequent call after cancellation must succeed");
+    });
+}
+
+/// Regression test (#17): `Cluster::connect` must enforce the request timeout
+/// on `ApiVersions` during handshake rather than hanging forever.
+#[test]
+fn connect_timeout_bounds_hung_handshake() {
+    sim::start_with(
+        Vec::new(),
+        Vec::new(),
+        vec![Hang {
+            api: ApiKey::ApiVersions,
+            times: 1,
+        }],
+    );
+
+    drive(async {
+        let err = barnabas_client::Cluster::connect(Sim, &bootstrap(), "sim")
+            .await
+            .err()
+            .expect("hung ApiVersions must time out");
+        assert!(
+            matches!(
+                err,
+                barnabas_client::Error::Timeout {
+                    op: ApiKey::ApiVersions,
+                    ..
+                }
+            ),
+            "expected Timeout on ApiVersions, got: {err}"
+        );
+    });
+}
+
+/// Regression test (#18): an interrupted/timed-out `EndTxn` can be retried
+/// with the same decision (`commit_transaction`), while flipping to
+/// `abort_transaction` is refused with `TransactionEnding`.
+#[test]
+fn interrupted_end_transaction_can_be_retried_and_rejects_flip() {
+    sim::start_with(
+        Vec::new(),
+        Vec::new(),
+        vec![Hang {
+            api: ApiKey::EndTxn,
+            times: 1,
+        }],
+    );
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        producer.send("t", 0, &records(1)).await.expect("send");
+
+        let err = producer
+            .commit_transaction()
+            .await
+            .expect_err("first EndTxn hangs and times out");
+        assert!(matches!(err, barnabas_client::Error::Timeout { .. }));
+        assert_eq!(producer.state(), barnabas_core::TxnState::Ending);
+
+        // Flipping commit -> abort must be rejected.
+        let flip = producer
+            .abort_transaction()
+            .await
+            .expect_err("cannot switch from commit to abort");
+        assert!(matches!(
+            flip,
+            barnabas_client::Error::Producer(
+                barnabas_core::producer::ProducerError::TransactionEnding { committed: true }
+            )
+        ));
+
+        // Retrying commit must succeed and return to Ready.
+        producer
+            .commit_transaction()
+            .await
+            .expect("retrying commit must succeed");
+        assert_eq!(producer.state(), barnabas_core::TxnState::Ready);
+    });
+}
+
+/// Regression test (#19): consumer-group errors from `TxnOffsetCommit` (e.g.,
+/// `ILLEGAL_GENERATION` 22) must NOT fence the producer so `abort_transaction()`
+/// can still clean up the open transaction.
+#[test]
+fn txn_offset_commit_group_error_does_not_fence_producer() {
+    sim::start(vec![Fault {
+        api: ApiKey::TxnOffsetCommit,
+        code: 22, // ILLEGAL_GENERATION
+        times: 1,
+        after: 0,
+    }]);
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-c",
+            barnabas_core::IsolationLevel::ReadCommitted,
+        )
+        .await
+        .expect("consumer");
+        sim::push_join(0, 1, "m-1", "other");
+        sim::push_sync(0, vec![0]);
+        consumer
+            .subscribe(
+                "g1",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::RangeAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe");
+        let _ = consumer.heartbeat().await.expect("settle group");
+        let meta = consumer.group_metadata().expect("stable group metadata");
+
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        let mut offsets = std::collections::BTreeMap::new();
+        offsets.insert(barnabas_core::group::TopicPartition::new("t", 0), 5);
+        let err = producer
+            .send_offsets_to_transaction(&offsets, &meta)
+            .await
+            .expect_err("ILLEGAL_GENERATION must fail send_offsets");
+        assert!(matches!(
+            err,
+            barnabas_client::Error::Broker { code: 22, .. }
+        ));
+        assert_eq!(
+            producer.state(),
+            barnabas_core::TxnState::InTransaction,
+            "group error must NOT fence the producer"
+        );
+        producer
+            .abort_transaction()
+            .await
+            .expect("abort must still succeed after group error");
+    });
+}
+
+/// Regression test (#28): `Producer::send` must return the base offset of the
+/// batch it enqueued, not `written.first()` from another pending partition.
+#[test]
+fn send_returns_offset_of_its_own_partition_when_other_batches_pending() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        // Enqueue 3 records on partition 0 (will get base_offset 0..3).
+        producer
+            .enqueue("t", 0, &records(3))
+            .await
+            .expect("enqueue");
+        // Send 1 record on partition 1 (will get base_offset 3).
+        let off = producer.send("t", 1, &records(1)).await.expect("send");
+        assert_eq!(
+            off, 3,
+            "send must return partition 1's offset (3), not partition 0's (0)"
+        );
+    });
+}
+
+/// Regression test (#7): if a `Fetch` response errors partway (e.g., partition
+/// 1 has a corrupt CRC), partition 0's position must NOT advance.
+#[test]
+fn consumer_poll_does_not_advance_positions_on_partial_error() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-c",
+            barnabas_core::IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+        consumer.assign("t", 0, 0).await.expect("assign 0");
+        consumer.assign("t", 1, 0).await.expect("assign 1");
+
+        let good_batch = sim::encode_fetch_batch(0, 3);
+        let mut bad_batch = sim::encode_fetch_batch(0, 1).to_vec();
+        // Corrupt CRC byte inside the magic-2 header (offset 17..21).
+        bad_batch[17] ^= 0xff;
+        sim::push_fetch(vec![
+            (0, 0, Some(good_batch)),
+            (1, 0, Some(Bytes::from(bad_batch))),
+        ]);
+
+        let err = consumer
+            .poll()
+            .await
+            .expect_err("corrupt p1 must fail poll");
+        assert!(matches!(err, barnabas_client::Error::Core(_)));
+        assert_eq!(
+            consumer.position_of("t", 0),
+            Some(0),
+            "p0 position must not advance when poll returns Err"
+        );
+    });
+}
+
+/// Regression test (#9a/#9b/#9c): cooperative rebalance must emit revocation of
+/// moved partitions (not swallow it or emit empty revocations), preserve live
+/// uncommitted offsets of retained partitions, and keep `self.group` on error.
+#[test]
+fn cooperative_rebalance_emits_revocation_and_preserves_retained_offsets() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Listener {
+        revoked: Rc<RefCell<Vec<Vec<i32>>>>,
+        assigned: Rc<RefCell<Vec<Vec<i32>>>>,
+    }
+    impl barnabas_client::RebalanceListener for Listener {
+        fn on_revoked(&mut self, parts: &[barnabas_core::group::TopicPartition]) {
+            self.revoked
+                .borrow_mut()
+                .push(parts.iter().map(|p| p.partition).collect());
+        }
+        fn on_assigned(&mut self, parts: &[barnabas_core::group::TopicPartition]) {
+            self.assigned
+                .borrow_mut()
+                .push(parts.iter().map(|p| p.partition).collect());
+        }
+    }
+
+    sim::start(Vec::new());
+
+    drive(async {
+        let revoked = Rc::new(RefCell::new(Vec::new()));
+        let assigned = Rc::new(RefCell::new(Vec::new()));
+
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-c",
+            barnabas_core::IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+        consumer.set_rebalance_listener(Box::new(Listener {
+            revoked: Rc::clone(&revoked),
+            assigned: Rc::clone(&assigned),
+        }));
+
+        // Initial cooperative join: gets partitions [0, 1].
+        sim::set_committed_offset(0, 10);
+        sim::set_committed_offset(1, 20);
+        sim::push_join(0, 1, "m-1", "other");
+        sim::push_sync(0, vec![0, 1]);
+
+        consumer
+            .subscribe(
+                "coop-g",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::group::CooperativeStickyAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe");
+
+        assert!(consumer.heartbeat().await.expect("initial join"));
+        assert_eq!(consumer.position_of("t", 0), Some(10));
+        assert_eq!(consumer.position_of("t", 1), Some(20));
+
+        // Advance p0's live uncommitted offset in memory to 42.
+        consumer.seek_to("t", 0, 42);
+
+        // Now cooperative rebalance triggers: Heartbeat -> REBALANCE_IN_PROGRESS (27),
+        // JoinGroup -> gen 2, SyncGroup -> [0] (revoking [1]!),
+        // then second cooperative round: JoinGroup -> gen 3, SyncGroup -> [0].
+        sim::push_heartbeat(27);
+        sim::push_join(0, 2, "m-1", "other");
+        sim::push_sync(0, vec![0]);
+        sim::push_join(0, 3, "m-1", "other");
+        sim::push_sync(0, vec![0]);
+
+        assert!(consumer.heartbeat().await.expect("rebalance"));
+        assert_eq!(
+            *revoked.borrow(),
+            vec![vec![1]],
+            "must emit exact revocation [1] with no empty revocations"
+        );
+        assert_eq!(
+            consumer.position_of("t", 0),
+            Some(42),
+            "retained partition p0 must keep its live offset 42, not reset to committed 10"
+        );
+        assert_eq!(
+            consumer.position_of("t", 1),
+            None,
+            "revoked p1 must be removed"
+        );
+    });
+}
+
+/// Regression test (#20): `NOT_LEADER_OR_FOLLOWER` on one partition in a
+/// `FetchResponse` must invalidate that partition's leader without failing the
+/// poll or losing sibling healthy partitions' records.
+#[test]
+fn consumer_fetch_not_leader_refreshes_without_failing_siblings() {
+    sim::start(Vec::new());
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-c",
+            barnabas_core::IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+        consumer.assign("t", 0, 0).await.expect("assign 0");
+        consumer.assign("t", 1, 0).await.expect("assign 1");
+
+        sim::push_fetch(vec![
+            (0, 0, Some(sim::encode_fetch_batch(0, 2))),
+            (1, 6, None), // NOT_LEADER_OR_FOLLOWER
+        ]);
+
+        let groups = consumer
+            .poll()
+            .await
+            .expect("healthy sibling p0 must succeed");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].partition, 0);
+        assert_eq!(groups[0].len(), 2);
+        assert_eq!(consumer.position_of("t", 0), Some(2));
+        assert!(
+            consumer.metadata_leader("t", 1).is_none(),
+            "p1 leader must be invalidated after NOT_LEADER_OR_FOLLOWER"
+        );
+    });
+}
+
+/// Regression test (#22): `Consumer::assign` must not leave `EARLIEST`/`LATEST`
+/// sentinels in `positions` if `ListOffsets` fails.
+#[test]
+fn consumer_assign_does_not_leave_sentinel_when_list_offsets_fails() {
+    sim::start(vec![Fault {
+        api: ApiKey::ListOffsets,
+        code: 29, // TOPIC_AUTHORIZATION_FAILED
+        times: 1,
+        after: 0,
+    }]);
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &bootstrap(),
+            "sim-c",
+            barnabas_core::IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("consumer");
+        let _ = consumer
+            .assign("t", 0, barnabas_client::EARLIEST)
+            .await
+            .expect_err("ListOffsets fault must fail assign");
+        assert_eq!(
+            consumer.position_of("t", 0),
+            None,
+            "EARLIEST sentinel must not remain in positions after ListOffsets failure"
+        );
+    });
+}
+
+/// Regression test (#18): `Admin::delete_topics` must negotiate down to v5
+/// (`topic_names`) against Redpanda v24.2.7 and use v6 (`topics`) against
+/// brokers supporting v6, forgetting deleted topics from cluster metadata.
+#[test]
+fn admin_delete_topics_negotiates_v5_and_v6() {
+    // Case 1: Redpanda v24.2.7 caps DeleteTopics at v5.
+    sim::start(Vec::new());
+    sim::set_api_versions(vec![(ApiKey::DeleteTopics, 0, 5)]);
+    drive(async {
+        let mut admin = barnabas_client::Admin::connect(Sim, &bootstrap(), "sim-admin")
+            .await
+            .expect("admin");
+        admin.cluster().refresh_metadata("t").await.expect("meta");
+        assert_eq!(admin.cluster().metadata().partition_count("t"), 4);
+
+        admin
+            .delete_topics(&["t".to_owned()])
+            .await
+            .expect("DeleteTopics v5 must succeed using topic_names");
+        assert_eq!(
+            admin.cluster().metadata().partition_count("t"),
+            0,
+            "delete_topics must forget deleted topic metadata"
+        );
+    });
+
+    // Case 2: Kafka 3.9 supports DeleteTopics v6.
+    sim::start(Vec::new());
+    sim::set_api_versions(vec![(ApiKey::DeleteTopics, 0, 6)]);
+    drive(async {
+        let mut admin = barnabas_client::Admin::connect(Sim, &bootstrap(), "sim-admin")
+            .await
+            .expect("admin");
+        admin
+            .delete_topics(&["t".to_owned()])
+            .await
+            .expect("DeleteTopics v6 must succeed using topics");
+    });
+}
+
+/// Regression test (RPC audit): `LeaveGroup` must populate `members` on v3+
+/// (not `member_id`, which silently failed encode!) and `member_id` on v0..=2.
+#[test]
+fn leave_group_encodes_correctly_for_v3_and_v2() {
+    for max_ver in [3i16, 2i16] {
+        sim::start(Vec::new());
+        sim::set_api_versions(vec![(ApiKey::LeaveGroup, 0, max_ver)]);
+        sim::push_join(0, 1, "m-1", "other");
+        sim::push_sync(0, vec![0]);
+
+        drive(async {
+            let mut consumer = barnabas_client::Consumer::<Sim>::new(
+                Sim,
+                &bootstrap(),
+                "sim-c",
+                barnabas_core::IsolationLevel::ReadUncommitted,
+            )
+            .await
+            .expect("consumer");
+            consumer
+                .subscribe(
+                    "g-leave",
+                    vec!["t".to_owned()],
+                    Box::new(barnabas_core::RangeAssignor),
+                    barnabas_client::EARLIEST,
+                )
+                .await
+                .expect("subscribe");
+            let _ = consumer.heartbeat().await.expect("join");
+            consumer.unsubscribe().await.expect("unsubscribe");
+
+            let j = journal();
+            assert_eq!(
+                j.count(ApiKey::LeaveGroup),
+                1,
+                "LeaveGroup v{max_ver} must actually reach the broker"
+            );
+        });
+    }
+}
+
+/// Regression test (RPC audit): `FindCoordinator` adapts when a broker
+/// requires v4+ (`coordinator_keys` + `coordinators`), and malformed
+/// `ApiVersions` (`min > max`) never panics.
+#[test]
+fn find_coordinator_v4_and_malformed_api_versions_do_not_panic() {
+    sim::start(Vec::new());
+    sim::set_api_versions(vec![
+        (ApiKey::FindCoordinator, 4, 6),
+        (ApiKey::Metadata, 12, 3), // malformed min > max: must be ignored, not panic!
+    ]);
+
+    drive(async {
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        producer.send("t", 0, &records(1)).await.expect("send");
+        producer.commit_transaction().await.expect("commit");
+    });
 }

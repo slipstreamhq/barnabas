@@ -18,7 +18,7 @@
 
 use std::collections::VecDeque;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use kafka_protocol::messages::{ApiKey, RequestHeader, ResponseHeader};
 use kafka_protocol::protocol::{encode_request_header_into_buffer, Decodable, Encodable, StrBytes};
 
@@ -105,12 +105,13 @@ impl Connection {
         req.encode(&mut body, version)
             .map_err(|e| Error::Codec(format!("encode {api_key:?} v{version}: {e}")))?;
 
+        let wire = frame::frame(&body)?;
         self.in_flight.push_back(Pending {
             api_key,
             version,
             correlation_id,
         });
-        frame::frame(&body)
+        Ok(wire)
     }
 
     /// Feed bytes from the socket.
@@ -167,12 +168,21 @@ impl Connection {
     /// [`Error::Codec`] if decoding fails.
     pub fn decode<R: Decodable>(resp: &PendingResponse) -> Result<R> {
         let mut body = resp.body.clone();
-        R::decode(&mut body, resp.version).map_err(|e| {
+        let decoded = R::decode(&mut body, resp.version).map_err(|e| {
             Error::Codec(format!(
                 "decode {:?} v{} response: {e}",
                 resp.api_key, resp.version
             ))
-        })
+        })?;
+        if body.has_remaining() {
+            return Err(Error::Codec(format!(
+                "decode {:?} v{} response: {} trailing byte(s)",
+                resp.api_key,
+                resp.version,
+                body.remaining()
+            )));
+        }
+        Ok(decoded)
     }
 }
 
@@ -333,5 +343,39 @@ mod tests {
         ));
         assert_eq!(conn.next_response().unwrap().unwrap().correlation_id, 1);
         assert_eq!(conn.next_response().unwrap().unwrap().correlation_id, 2);
+    }
+
+    /// Regression test (#30): trailing unconsumed bytes in a response frame
+    /// indicate version/framing desync and must be rejected.
+    #[test]
+    fn trailing_bytes_in_response_are_rejected() {
+        let mut conn = Connection::new(StrBytes::from_static_str("test"));
+        conn.request(ApiKey::ApiVersions, 3, &ApiVersionsRequest::default())
+            .unwrap();
+        let mut wire = bytes::BytesMut::from(
+            &broker_response(ApiKey::ApiVersions, 3, 1, &api_versions_response(1))[..],
+        );
+        // Append 1 trailing garbage byte and update the 4-byte length prefix.
+        wire.extend_from_slice(&[0x42]);
+        let new_len = (wire.len() - 4) as i32;
+        wire[..4].copy_from_slice(&new_len.to_be_bytes());
+
+        conn.push_bytes(&wire);
+        let resp = conn.next_response().unwrap().expect("a response");
+        assert!(
+            Connection::decode::<ApiVersionsResponse>(&resp).is_err(),
+            "trailing garbage bytes must fail decode"
+        );
+    }
+
+    /// Regression test (#6a): an encode error in `Connection::request` must not
+    /// push a ghost entry onto `in_flight`.
+    #[test]
+    fn failed_request_encode_does_not_pollute_in_flight() {
+        let mut conn = Connection::new(StrBytes::from_static_str("test"));
+        assert!(conn
+            .request(ApiKey::ApiVersions, 999, &ApiVersionsRequest::default())
+            .is_err());
+        assert_eq!(conn.in_flight(), 0);
     }
 }

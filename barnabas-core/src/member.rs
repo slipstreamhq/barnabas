@@ -151,6 +151,12 @@ impl GroupMember {
         &self.lost
     }
 
+    /// Take and clear the pending list of lost partitions once the caller has
+    /// revoked them.
+    pub fn take_lost(&mut self) -> Vec<TopicPartition> {
+        std::mem::take(&mut self.lost)
+    }
+
     #[must_use]
     pub fn group_id(&self) -> &str {
         &self.group_id
@@ -288,9 +294,8 @@ impl GroupMember {
                 }
             }
             codes::UNKNOWN_MEMBER_ID | codes::FENCED_INSTANCE_ID => {
-                // Our identity is gone. Forget it *and* what it owned.
-                self.member_id = String::new();
-                self.revoke_and_rejoin();
+                // Our identity is gone. Forget it, its generation, and what it owned.
+                self.fence_and_clear();
                 Step::Join {
                     member_id: String::new(),
                 }
@@ -361,8 +366,7 @@ impl GroupMember {
                 }
             }
             codes::UNKNOWN_MEMBER_ID | codes::FENCED_INSTANCE_ID => {
-                self.member_id = String::new();
-                self.revoke_and_rejoin();
+                self.fence_and_clear();
                 Step::Join {
                     member_id: String::new(),
                 }
@@ -393,8 +397,7 @@ impl GroupMember {
                 }
             }
             codes::UNKNOWN_MEMBER_ID | codes::FENCED_INSTANCE_ID => {
-                self.member_id = String::new();
-                self.revoke_and_rejoin();
+                self.fence_and_clear();
                 Step::Join {
                     member_id: String::new(),
                 }
@@ -415,8 +418,32 @@ impl GroupMember {
     /// Leaving deliberately, so the group rebalances now rather than at the
     /// session timeout.
     pub fn on_leave(&mut self) {
-        self.member_id = String::new();
-        self.revoke_and_rejoin();
+        self.fence_and_clear();
+    }
+
+    /// React to an `OffsetCommit` coordinator error that invalidates membership
+    /// or signals a rebalance.
+    pub fn on_commit_error(&mut self, error: i16) {
+        match error {
+            codes::UNKNOWN_MEMBER_ID | codes::FENCED_INSTANCE_ID => self.fence_and_clear(),
+            codes::ILLEGAL_GENERATION | codes::REBALANCE_IN_PROGRESS => self.revoke_and_rejoin(),
+            _ => {}
+        }
+    }
+
+    /// Forget identity, generation, and **every** assigned partition regardless
+    /// of rebalance protocol.
+    ///
+    /// Used when fenced (`UNKNOWN_MEMBER_ID`, `FENCED_INSTANCE_ID`) or leaving:
+    /// even a cooperative member no longer belongs to the group and must stop
+    /// reading everything it held.
+    fn fence_and_clear(&mut self) {
+        self.member_id.clear();
+        self.generation = NO_GENERATION;
+        self.lost = std::mem::take(&mut self.assignment);
+        self.pending_members.clear();
+        self.leader = false;
+        self.state = MemberState::Unjoined;
     }
 
     /// The assignment the leader computed, for the leader's own `SyncGroup`.
@@ -798,6 +825,38 @@ mod tests {
         assert_eq!(m.on_sync(codes::NONE, vec![tp(0)]), Step::Heartbeat);
         assert!(m.lost().is_empty());
         assert_eq!(m.state(), MemberState::Stable);
+    }
+
+    /// Regression test (#9d): fencing (`UNKNOWN_MEMBER_ID` / `FENCED_INSTANCE_ID`)
+    /// and `on_leave` must clear generation, assignment, and report lost partitions
+    /// even in Cooperative mode.
+    #[test]
+    fn cooperative_fencing_clears_generation_and_reports_lost_partitions() {
+        for code in [codes::UNKNOWN_MEMBER_ID, codes::FENCED_INSTANCE_ID] {
+            let mut m = cooperative();
+            m.on_join(codes::NONE, 5, "m-1", "m-2", vec![]);
+            m.on_sync(codes::NONE, vec![tp(0), tp(1)]);
+
+            let step = m.on_heartbeat(code);
+            assert_eq!(
+                step,
+                Step::Join {
+                    member_id: String::new()
+                }
+            );
+            assert_eq!(m.generation(), NO_GENERATION, "code {code}");
+            assert!(m.assignment().is_empty(), "code {code}");
+            assert_eq!(m.lost(), &[tp(0), tp(1)], "code {code}");
+            assert!(m.member_id().is_empty(), "code {code}");
+        }
+
+        let mut m = cooperative();
+        m.on_join(codes::NONE, 5, "m-1", "m-2", vec![]);
+        m.on_sync(codes::NONE, vec![tp(0), tp(1)]);
+        m.on_leave();
+        assert_eq!(m.generation(), NO_GENERATION);
+        assert!(m.assignment().is_empty());
+        assert_eq!(m.lost(), &[tp(0), tp(1)]);
     }
 
     /// **The invariant behind all of it**: whenever this member is not stable,
