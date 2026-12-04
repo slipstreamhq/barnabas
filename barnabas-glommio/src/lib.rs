@@ -15,11 +15,10 @@
 //! side outright.
 
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::time::Duration;
 
 use futures_lite::{AsyncReadExt as _, AsyncWriteExt as _};
-use glommio::net::TcpStream;
+use glommio::net::{TcpConnector, TcpKeepalive, TcpStream};
 
 #[cfg(feature = "tls")]
 pub mod tls;
@@ -40,58 +39,30 @@ const KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 /// Interval between subsequent TCP keepalive probes.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Outbound TCP connector configured with `TCP_NODELAY` and `SO_KEEPALIVE`
+/// before `IORING_OP_CONNECT` runs, backed by glommio's native async `io_uring`
+/// DNS resolver and RFC 8305 Happy Eyeballs multi-address failover.
+///
+/// - **`TCP_NODELAY`**: Kafka is request/response over a long-lived
+///   connection, which is the exact shape Nagle's algorithm penalises: a
+///   request whose last segment is partial waits for the peer's ACK, and the
+///   peer's delayed-ACK timer holds that for tens of milliseconds. The Java
+///   client and librdkafka both set this. Measuring rskafka, which does not,
+///   showed the cost precisely — a reproducible ~41 ms per request at one
+///   payload size, and 24 requests/s where neighbouring sizes managed 20 000.
+/// - **`SO_KEEPALIVE`**: Detect silently dead broker connections (e.g.,
+///   half-open links behind a NAT or firewall).
+const CONNECTOR: TcpConnector = TcpConnector::new().nodelay(true).keepalive(Some(
+    TcpKeepalive::new()
+        .with_time(KEEPALIVE_TIME)
+        .with_interval(KEEPALIVE_INTERVAL),
+));
+
 fn glommio_to_io(err: glommio::GlommioError<()>) -> io::Error {
     match err {
         glommio::GlommioError::IoError(io) => io,
         other => io::Error::other(other.to_string()),
     }
-}
-
-fn resolve_addrs(addr: &str) -> io::Result<Vec<SocketAddr>> {
-    if let Ok(sa) = addr.parse::<SocketAddr>() {
-        return Ok(vec![sa]);
-    }
-    let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
-    if addrs.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("could not resolve any addresses for {addr:?}"),
-        ));
-    }
-    Ok(addrs)
-}
-
-async fn connect_addrs(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
-    let mut last_err = None;
-    for &sa in addrs {
-        match TcpStream::connect(sa).await {
-            Ok(stream) => {
-                // **TCP_NODELAY.** Kafka is request/response over a long-lived
-                // connection, which is the exact shape Nagle's algorithm penalises:
-                // a request whose last segment is partial waits for the peer's ACK,
-                // and the peer's delayed-ACK timer holds that for tens of
-                // milliseconds. The Java client and librdkafka both set this.
-                // Measuring rskafka, which does not, showed the cost precisely — a
-                // reproducible ~41 ms per request at one payload size, and 24
-                // requests/s where neighbouring sizes managed 20 000.
-                stream.set_nodelay(true).map_err(glommio_to_io)?;
-                // **SO_KEEPALIVE.** Detect silently dead broker connections
-                // (e.g., half-open links behind a NAT or firewall).
-                let keepalive = socket2::TcpKeepalive::new()
-                    .with_time(KEEPALIVE_TIME)
-                    .with_interval(KEEPALIVE_INTERVAL);
-                socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive)?;
-                return Ok(stream);
-            }
-            Err(err) => last_err = Some(glommio_to_io(err)),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no socket addresses to connect",
-        )
-    }))
 }
 
 /// The runtime selector. Never instantiated — it exists to name a choice.
@@ -102,14 +73,31 @@ impl barnabas_client::Transport for Glommio {
     type Stream = TcpStream;
 
     async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
-        // Resolve every candidate address and try them in order (glommio's
-        // `TcpStream::connect` only attempts the first resolved address).
-        let addrs = resolve_addrs(addr)?;
-        connect_addrs(&addrs).await
+        CONNECTOR.connect(addr).await.map_err(glommio_to_io)
     }
 
     async fn read(stream: &mut Self::Stream, buf: &mut [u8]) -> io::Result<usize> {
         stream.read(buf).await
+    }
+
+    async fn read_into(
+        stream: &mut Self::Stream,
+        buf: &mut bytes::BytesMut,
+        max_bytes: usize,
+    ) -> io::Result<usize> {
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        if buf.len().checked_add(max_bytes).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read_into length overflow",
+            ));
+        }
+        buf.reserve(max_bytes);
+        stream
+            .read_buf(&mut bytes::BufMut::limit(buf, max_bytes))
+            .await
     }
 
     async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
@@ -237,7 +225,12 @@ mod tests {
             );
         }
         assert_eq!(
-            connect_addrs(&[]).await.expect_err("empty slice").kind(),
+            CONNECTOR
+                .connect(&[][..])
+                .await
+                .map_err(glommio_to_io)
+                .expect_err("empty slice")
+                .kind(),
             io::ErrorKind::InvalidInput
         );
     }
@@ -256,12 +249,12 @@ mod tests {
 
         let mut client = Glommio.connect(&addr.to_string()).await.expect("connect");
         assert!(client.nodelay().expect("nodelay"), "TCP_NODELAY must be on");
-        assert!(
-            socket2::SockRef::from(&client)
-                .keepalive()
-                .expect("keepalive"),
-            "SO_KEEPALIVE must be on"
-        );
+        let keepalive = client
+            .keepalive()
+            .expect("keepalive")
+            .expect("SO_KEEPALIVE must be on");
+        assert_eq!(keepalive.time(), Some(KEEPALIVE_TIME));
+        assert_eq!(keepalive.interval(), Some(KEEPALIVE_INTERVAL));
 
         Glommio::write_all(&mut client, b"hello")
             .await
@@ -293,10 +286,19 @@ mod tests {
             let _stream = live_listener.accept().await.expect("accept");
         });
 
-        let stream = connect_addrs(&[closed_addr, live_addr])
+        let stream = CONNECTOR
+            .connect(&[closed_addr, live_addr][..])
             .await
+            .map_err(glommio_to_io)
             .expect("must fail over from refused address to live address");
         assert_eq!(stream.peer_addr().expect("peer_addr"), live_addr);
+        assert!(stream.nodelay().expect("nodelay"), "TCP_NODELAY must be on");
+        let keepalive = stream
+            .keepalive()
+            .expect("keepalive")
+            .expect("SO_KEEPALIVE must be on");
+        assert_eq!(keepalive.time(), Some(KEEPALIVE_TIME));
+        assert_eq!(keepalive.interval(), Some(KEEPALIVE_INTERVAL));
         drop(stream);
 
         server.await;
@@ -329,7 +331,7 @@ mod tests {
         let server = glommio::spawn_local(async move {
             let mut s = listener.accept().await.expect("accept");
             s.set_nodelay(true).expect("nodelay");
-            s.write_all(b"abcdefghij").await.expect("write 1");
+            s.write_all(b"01abcdefghij").await.expect("write 1");
             rx.recv().await.expect("signal");
             s.write_all(b"XYZ").await.expect("write 2");
             s.close().await.expect("close");
@@ -337,7 +339,6 @@ mod tests {
 
         let mut client = Glommio.connect(&addr.to_string()).await.expect("connect");
         let mut buf = bytes::BytesMut::from(&b"PRE:"[..]);
-        buf.reserve(1024);
 
         assert_eq!(
             Glommio::read_into(&mut client, &mut buf, 0)
@@ -354,15 +355,30 @@ mod tests {
         );
         assert_eq!(&buf[..], b"PRE:");
 
-        while buf.len() < 4 + 10 {
+        // Starting with zero spare capacity (`len == capacity`), `read_into`
+        // must reserve before reading rather than returning premature `Ok(0)`.
+        assert_eq!(buf.len(), buf.capacity());
+        while buf.len() < 4 + 2 {
+            let rem = 4 + 2 - buf.len();
+            let n = Glommio::read_into(&mut client, &mut buf, rem)
+                .await
+                .expect("zero-spare read");
+            assert!(n > 0, "unexpected premature EOF with zero spare capacity");
+        }
+        assert_eq!(&buf[..], b"PRE:01");
+
+        // Reserve far more than `max_bytes` to ensure `BufMut::limit` enforces
+        // the upper bound even when spare capacity exceeds `max_bytes`.
+        buf.reserve(1024);
+        while buf.len() < 4 + 2 + 10 {
             let n = Glommio::read_into(&mut client, &mut buf, 4)
                 .await
                 .expect("capped read");
             assert!((1..=4).contains(&n), "read {n} exceeded max_bytes=4");
         }
-        assert_eq!(&buf[..], b"PRE:abcdefghij");
+        assert_eq!(&buf[..], b"PRE:01abcdefghij");
 
-        // Mid-read cancellation must restore `buf.len()` via `TruncateGuard`.
+        // Mid-read cancellation must leave `buf.len()` unchanged.
         let len_before = buf.len();
         let waker = Waker::from(Arc::new(CountingWaker(AtomicUsize::new(0))));
         let mut cx = Context::from_waker(&waker);
@@ -371,7 +387,7 @@ mod tests {
             assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
         }
         assert_eq!(buf.len(), len_before);
-        assert_eq!(&buf[..], b"PRE:abcdefghij");
+        assert_eq!(&buf[..], b"PRE:01abcdefghij");
 
         tx.send(()).await.expect("send signal");
         while buf.len() < len_before + 3 {
@@ -380,14 +396,14 @@ mod tests {
                 .expect("post-cancel read");
             assert!(n > 0, "unexpected early EOF");
         }
-        assert_eq!(&buf[..], b"PRE:abcdefghijXYZ");
+        assert_eq!(&buf[..], b"PRE:01abcdefghijXYZ");
         assert_eq!(
             Glommio::read_into(&mut client, &mut buf, 64)
                 .await
                 .expect("eof read"),
             0
         );
-        assert_eq!(&buf[..], b"PRE:abcdefghijXYZ");
+        assert_eq!(&buf[..], b"PRE:01abcdefghijXYZ");
 
         server.await;
     }

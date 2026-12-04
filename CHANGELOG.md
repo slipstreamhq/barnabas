@@ -8,11 +8,15 @@ when they cannot. See the README's stability section.
 
 ### Breaking & Migration
 
-- **Upstream `glommio` (`main`, upcoming `0.12`) replaces `glommio-ng 0.11.1`**
+- **Upstream `glommio` (`main`, `0.13.0` `#4accf2a5`) replaces `glommio-ng 0.11.1`**
   in `barnabas-glommio` and `barnabas-bench`. As noted in `0.2.0`,
   `barnabas-glommio` exposes `glommio::net::TcpStream` publicly, so your
   application must share the same single `glommio` copy to avoid duplicate
-  reactors/executor thread-locals.
+  reactors/executor thread-locals. `barnabas-glommio` now enables `glommio`'s
+  `bytes` feature for zero-fill-free `Glommio::read_into` (`TcpStream::read_buf`),
+  switches `Glommio::connect` to glommio's native `TcpConnector` (non-blocking
+  `io_uring` DNS, Happy Eyeballs multi-address failover, pre-connect
+  `TCP_NODELAY` and `TcpKeepalive`), and drops its direct `socket2` dependency.
 - **`Producer::set_max_in_flight` is clamped to `1..=5`.** Kafka's idempotent
   broker deduplication cache holds at most 5 batches per partition; allowing
   `> 5` in flight risks evicting an unretired batch across an ambiguous

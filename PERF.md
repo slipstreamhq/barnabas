@@ -615,6 +615,23 @@ Neither runtime showed throughput degradation or RSS creep across 60 seconds (~4
 produced per run). Glommio's ~9 MiB higher flat baseline RSS reflects its pre-registered io_uring
 rings and executor buffers.
 
+## Upstream `glommio 0.13.0` (`4accf2a5`) delta (2026-12-04)
+
+Upgrading `barnabas-glommio` from upstream `glommio` `ab333f27` to `0.13.0` (`4accf2a5` — uninit `read_buf` + direct `libc::send` `yolo_send` in #264, async `io_uring` DNS + Happy Eyeballs `TcpConnector` + native `TcpKeepalive` in #265, and `sys_membarrier` elimination + modern `io_uring` flags + zero-alloc inline timers in #267) and overriding `Glommio::read_into` with `TcpStream::read_buf` (0 `unsafe`, 0 `memset`) closed the remaining small-batch, batched-produce, and consume peak gaps against `barnabas-tokio`.
+
+Focused 3-pass `--release` run (`BARNABAS_RUNTIME=glommio BARNABAS_NO_COMPETITORS=1 BARNABAS_CELLS=consume,latency,e2e,cores,idle,produce`, Pass 1 warm-up + Passes 2–3 warm, against the same 3-broker Kafka 3.9.0 cluster):
+
+| cell | `ab333f27` glommio (3 runs) | `4accf2a5` glommio (warm P2–P3 / all 3) | `fb466f1` tokio (ref) |
+|---|---:|---:|---:|
+| produce `b1, 128 B` (keyed / 1p) | 17.5–29.3k / 10.1–34.6k | **32.8–36.4k** *(P1: 16.9k)* / **31.0–31.4k** *(P1: 9.5k)* | 28.3–40.9k / 17.2–35.9k |
+| produce `b1000, 128 B` (keyed / 1p) | 5.63–6.48M / 5.35–6.08M | **6.04–6.79M** *(P1: 3.67M)* / **6.38–6.76M** *(P1: 5.08M)* | 6.07–7.10M / 4.96–6.85M |
+| produce `b1000, 1 KiB` / `8 KiB` | 2.46–2.69M / 225–404k | **2.36–2.87M** / **375–444k** | 2.74–2.85M / 134–437k |
+| produce latency p50 / p99 | 0.028–0.035 / 0.068–0.101 ms | **0.029–0.033 / 0.071–0.075 ms** *(P1: 0.039 / 0.139; max 1.33 ms, 1 spike 34.2 ms)* | 0.026–0.029 / 0.063–0.078 ms |
+| many cores (1 / 2 / 4 / 8) | 6.6–6.7 / 12.4–12.6 / 16.8–21.0 / 22.0–28.5 M | 4.7–6.6 / 11.1–11.9 / 16.8–20.1 / **24.3–29.4 M** | 6.0–7.4 / 3.3–11.4 / 18.3–20.1 / 29.5–30.6 M |
+| consume `batch len` / `value_bytes` | 19.64–21.03M / 19.58–20.90M | **19.67–21.58M** *(P1: 17.68M)* / **19.48–21.42M** | 21.60–22.36M / 20.95–21.91M |
+| e2e (prefetch) p50 / p99 / max | 0.037–0.052 / 0.115–0.130 / 0.85–1.33 ms | 0.051–0.055 / 0.120–0.122 / **0.81–1.02 ms** *(P1: 0.069/0.165/1.36)* | 0.039–0.049 / 0.090–0.108 / 0.53–1.11 ms |
+| idle (64p) full / KIP-227 | 10.5–18.6k / 14.8–23.7k | 15.9–17.7k / 17.1–20.7k *(P1: 11.5k / 15.6k)* | 16.1–21.7k / 17.4–23.1k |
+
 ## What is still unmeasured
 
 - **No real network and no replication.** Three brokers on one machine share a page cache and a
