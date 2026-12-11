@@ -315,6 +315,8 @@ pub struct Consumer<
     listener: Option<Box<L>>,
     /// `(session, rebalance)`, applied when a group is joined.
     group_timeouts: Option<(Duration, Duration)>,
+    /// Static group instance id (KIP-345), applied when a group is joined.
+    group_instance_id: Option<String>,
     /// Partitions held but not fetched. Separate from `positions` because a
     /// paused partition is still **assigned**: it keeps its offset, it counts
     /// against the group, and resuming it must not re-resolve where it was.
@@ -386,6 +388,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
             last_auto_commit: None,
             listener: None,
             group_timeouts: None,
+            group_instance_id: None,
             generation: 0,
         }
     }
@@ -545,6 +548,9 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
             protocol
                 .set_rebalance_timeout(i32::try_from(rebalance.as_millis()).unwrap_or(i32::MAX));
         }
+        if let Some(ref instance_id) = self.group_instance_id {
+            protocol.set_group_instance_id(Some(instance_id.clone()));
+        }
         self.group = Some(protocol);
         self.generation += 1;
         Ok(())
@@ -587,6 +593,23 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
     /// disagree with what the group was told.
     pub fn set_group_timeouts(&mut self, session: Duration, rebalance: Duration) {
         self.group_timeouts = Some((session, rebalance));
+    }
+
+    /// Configure KIP-345 static group membership (`group.instance.id`).
+    ///
+    /// A static member keeps its partition assignment across brief restarts
+    /// within `session.timeout.ms` (as long as it does not call
+    /// [`Self::unsubscribe`]), and a second consumer joining with the same
+    /// instance id fences the earlier instance with `FENCED_INSTANCE_ID` (82).
+    ///
+    /// Must be set before [`Self::subscribe`].
+    ///
+    /// # Panics
+    /// If `instance_id` is empty.
+    pub fn set_group_instance_id(&mut self, instance_id: impl Into<String>) {
+        let id = instance_id.into();
+        assert!(!id.is_empty(), "group_instance_id must not be empty");
+        self.group_instance_id = Some(id);
     }
 
     /// Tell the coordinator this member is alive, without polling.
@@ -676,7 +699,38 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         let Some(group) = self.group.as_mut() else {
             return Err(Error::Missing("a group to commit to"));
         };
-        crate::group::GroupProtocol::commit(group, &mut self.cluster, &offsets).await
+        match crate::group::GroupProtocol::commit(group, &mut self.cluster, &offsets).await {
+            Ok(()) => Ok(()),
+            Err(e @ Error::Broker { code: 82, .. }) => {
+                self.revoke_all_fenced();
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn revoke_all_fenced(&mut self) {
+        let lost: Vec<barnabas_core::group::TopicPartition> = self
+            .positions
+            .iter()
+            .flat_map(|(topic, parts)| {
+                parts
+                    .keys()
+                    .map(move |&p| barnabas_core::group::TopicPartition::new(topic.clone(), p))
+            })
+            .collect();
+        if !lost.is_empty() {
+            if let Some(listener) = self.listener.as_mut() {
+                listener.on_revoked(&lost);
+            }
+            self.positions.clear();
+            self.paused.clear();
+            self.generation += 1;
+            self.next_metadata_check = None;
+            for session in self.sessions.values_mut() {
+                session.reset();
+            }
+        }
     }
 
     /// How long a topic's metadata may go unrefreshed.
@@ -882,7 +936,18 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
                 let Some(group) = self.group.as_mut() else {
                     return Ok(changed);
                 };
-                crate::group::GroupProtocol::advance(group, &mut self.cluster).await?
+                match crate::group::GroupProtocol::advance(group, &mut self.cluster).await {
+                    Ok(outcome) => outcome,
+                    Err(e @ Error::Broker { code: 82, .. }) => {
+                        // `FENCED_INSTANCE_ID` (82): another static member took
+                        // over our `group.instance.id`. Revoke all locally held
+                        // partitions immediately and surface the fatal error
+                        // instead of rejoining in a fencing loop.
+                        self.revoke_all_fenced();
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             };
 
             let settled = match outcome {

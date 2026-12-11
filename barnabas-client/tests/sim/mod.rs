@@ -70,6 +70,17 @@ pub struct Journal {
     pub fetch_sessions: Vec<(i32, i32)>,
     /// `(min_bytes, max_bytes, first_partition_max_bytes)` sent on each `FetchRequest`.
     pub fetch_budgets: Vec<(i32, i32, Option<i32>)>,
+    /// Decoded per-record headers for each accepted produced record (preserving duplicates).
+    pub produced_headers: Vec<Vec<(Bytes, Option<Bytes>)>>,
+    /// Recorded `group.instance.id` values seen on KIP-345 group RPCs.
+    pub join_instance_ids: Vec<Option<String>>,
+    pub sync_instance_ids: Vec<Option<String>>,
+    pub heartbeat_instance_ids: Vec<Option<String>>,
+    pub offset_commit_instance_ids: Vec<Option<String>>,
+    pub leave_instance_ids: Vec<Option<String>>,
+    pub txn_offset_commit_instance_ids: Vec<Option<String>>,
+    /// Raw `SaslAuthenticate` payloads received under `OAUTHBEARER`.
+    pub oauth_auth_bytes: Vec<Bytes>,
     /// Number of times `Sim::sleep` was awaited.
     pub sleeps: usize,
 }
@@ -148,6 +159,10 @@ struct World {
     sasl_mechanism: Option<String>,
     scram_client_first_bare: Option<String>,
     scram_server_first: Option<String>,
+    /// Optional JSON error challenge returned on initial `OAUTHBEARER` `SaslAuthenticate`.
+    oauth_error_challenge: Option<String>,
+    /// `session_lifetime_ms` returned in `SaslAuthenticateResponse`.
+    sasl_session_lifetime_ms: i64,
 }
 
 thread_local! {
@@ -271,6 +286,17 @@ pub fn set_coordinator_node(node_id: i32) {
 /// Configure which broker node id `Metadata` advertises as the cluster controller.
 pub fn set_controller_node(node_id: i32) {
     WORLD.with(|w| w.borrow_mut().controller_node = Some(node_id));
+}
+
+/// Configure an RFC 7628 §3.2.2 JSON error challenge returned by `SaslAuthenticate`
+/// for `OAUTHBEARER` (simulating an invalid or expired token).
+pub fn set_oauth_error_challenge(json: Option<&str>) {
+    WORLD.with(|w| w.borrow_mut().oauth_error_challenge = json.map(str::to_owned));
+}
+
+/// Configure `session_lifetime_ms` returned in `SaslAuthenticateResponse` (KIP-368).
+pub fn set_sasl_session_lifetime_ms(ms: i64) {
+    WORLD.with(|w| w.borrow_mut().sasl_session_lifetime_ms = ms);
 }
 
 /// Take the journal for assertions.
@@ -695,6 +721,10 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         }
         ApiKey::TxnOffsetCommit => {
             let req = TxnOffsetCommitRequest::decode(&mut buf, version).expect("txn offset commit");
+            world
+                .journal
+                .txn_offset_commit_instance_ids
+                .push(req.group_instance_id.as_ref().map(|s| s.to_string()));
             let mut r = TxnOffsetCommitResponse::default();
             r.topics = req
                 .topics
@@ -777,6 +807,10 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         }
         ApiKey::JoinGroup => {
             let req = JoinGroupRequest::decode(&mut buf, version).expect("join group");
+            world
+                .journal
+                .join_instance_ids
+                .push(req.group_instance_id.as_ref().map(|s| s.to_string()));
             let (err, gen_id, member_id, leader_id) =
                 world.join_queue.pop_front().unwrap_or_else(|| {
                     (
@@ -805,6 +839,10 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         }
         ApiKey::SyncGroup => {
             let req = SyncGroupRequest::decode(&mut buf, version).expect("sync group");
+            world
+                .journal
+                .sync_instance_ids
+                .push(req.group_instance_id.as_ref().map(|s| s.to_string()));
             let mut r = SyncGroupResponse::default();
             if let Some((err, partitions)) = world.sync_queue.pop_front() {
                 r.error_code = fault.unwrap_or(err);
@@ -837,7 +875,11 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
             encode(api_key, version, &header, &r)
         }
         ApiKey::Heartbeat => {
-            let _req = HeartbeatRequest::decode(&mut buf, version).expect("heartbeat");
+            let req = HeartbeatRequest::decode(&mut buf, version).expect("heartbeat");
+            world
+                .journal
+                .heartbeat_instance_ids
+                .push(req.group_instance_id.as_ref().map(|s| s.to_string()));
             let err = world.heartbeat_queue.pop_front().unwrap_or(0);
             let mut r = HeartbeatResponse::default();
             r.error_code = fault.unwrap_or(err);
@@ -849,6 +891,12 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
                 assert!(
                     !req.members.is_empty() && req.member_id.is_empty(),
                     "LeaveGroup v{version} must populate members and leave member_id empty"
+                );
+                world.journal.leave_instance_ids.push(
+                    req.members
+                        .first()
+                        .and_then(|m| m.group_instance_id.as_ref())
+                        .map(|s| s.to_string()),
                 );
             } else {
                 assert!(
@@ -893,6 +941,10 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
         }
         ApiKey::OffsetCommit => {
             let req = OffsetCommitRequest::decode(&mut buf, version).expect("offset commit");
+            world
+                .journal
+                .offset_commit_instance_ids
+                .push(req.group_instance_id.as_ref().map(|s| s.to_string()));
             let mut r = OffsetCommitResponse::default();
             r.topics = req
                 .topics
@@ -959,6 +1011,7 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
             r.mechanisms = vec![
                 StrBytes::from_static_str("PLAIN"),
                 StrBytes::from_static_str("SCRAM-SHA-256"),
+                StrBytes::from_static_str("OAUTHBEARER"),
             ];
             encode(api_key, version, &header, &r)
         }
@@ -994,6 +1047,19 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
                             let auth_msg = format!("{bare},{server_first},{final_without_proof}");
                             let sig = scram_sha256_server_sig(b"secret", b"salt", 4096, &auth_msg);
                             r.auth_bytes = Bytes::from(format!("v={sig}").into_bytes());
+                        }
+                    }
+                    Some("OAUTHBEARER") => {
+                        world.journal.oauth_auth_bytes.push(req.auth_bytes.clone());
+                        if req.auth_bytes.as_ref() == b"\x01" {
+                            // Client acknowledged RFC 7628 error challenge; terminate auth.
+                            r.error_code = 58;
+                        } else if let Some(challenge) = &world.oauth_error_challenge {
+                            r.auth_bytes = Bytes::from(challenge.clone().into_bytes());
+                        } else if !req.auth_bytes.starts_with(b"n,,\x01auth=Bearer ") {
+                            r.error_code = 58;
+                        } else {
+                            r.session_lifetime_ms = world.sasl_session_lifetime_ms;
                         }
                     }
                     _ => r.error_code = 58,
@@ -1138,9 +1204,21 @@ fn produce_response(
 
             if code == 0 {
                 if let Some(records) = partition.records.clone() {
+                    let raw_records = records.clone();
                     let mut bytes = records;
                     let set = kafka_protocol::records::RecordBatchDecoder::decode(&mut bytes)
                         .expect("decode produced batch");
+                    let lean_batches = barnabas_core::records::decode_lean(&raw_records)
+                        .expect("decode lean batches for headers")
+                        .expect("magic-2 batch");
+                    let record_headers: Vec<Vec<(Bytes, Option<Bytes>)>> = lean_batches
+                        .iter()
+                        .flat_map(|b| {
+                            b.records
+                                .iter()
+                                .map(|r| b.headers(r).expect("decode record headers"))
+                        })
+                        .collect();
                     let base_sequence = set.records.first().map_or(-1, |r| r.sequence);
                     let count = set.records.len() as i32;
 
@@ -1173,6 +1251,7 @@ fn produce_response(
                                 base_sequence,
                                 set.records.len(),
                             ));
+                            world.journal.produced_headers.extend(record_headers);
                             response.base_offset = assigned_offset;
                             if let Some(err_code) = persist_err {
                                 response.error_code = err_code;
@@ -1196,6 +1275,7 @@ fn produce_response(
                             base_sequence,
                             set.records.len(),
                         ));
+                        world.journal.produced_headers.extend(record_headers);
                         response.base_offset = assigned_offset;
                         if let Some(err_code) = persist_err {
                             response.error_code = err_code;

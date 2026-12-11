@@ -33,7 +33,10 @@ use kafka_protocol::messages::{
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 
-use crate::sasl::{base64_encode, try_plain_message, Credentials, SaslMechanism, ScramExchange};
+use crate::sasl::{
+    base64_encode, try_oauthbearer_message, try_plain_message, Credentials, SaslMechanism,
+    ScramExchange,
+};
 use crate::timeout::with_timeout;
 use crate::{check, Error, Result, Transport};
 
@@ -86,6 +89,10 @@ pub(crate) struct Broker<T: Transport> {
     /// the connection*, so the symptom is an unexplained EOF at connect rather
     /// than an error code.
     versions: BTreeMap<i16, (i16, i16)>,
+    /// Earliest instant at which this connection's SASL session should be
+    /// refreshed (80% of `SaslAuthenticateResponse.session_lifetime_ms`,
+    /// KIP-368). `None` when no session lifetime was advertised.
+    auth_refresh_at: Option<Instant>,
 }
 
 impl<T: Transport> Broker<T> {
@@ -96,12 +103,14 @@ impl<T: Transport> Broker<T> {
         credentials: Option<&Credentials>,
         timeout: Duration,
     ) -> Result<Self> {
-        // Refuse `SASL/PLAIN` over an unencrypted transport before opening a socket.
+        // Refuse cleartext-secret SASL mechanisms (`PLAIN`, `OAUTHBEARER`) over
+        // an unencrypted transport before opening a socket.
         if let Some(creds) = credentials {
             if creds.mechanism.requires_encryption() && !transport.is_encrypted() {
-                return Err(Error::Sasl(
-                    "SASL/PLAIN requires an encrypted (TLS) transport".to_owned(),
-                ));
+                return Err(Error::Sasl(format!(
+                    "SASL/{} requires an encrypted (TLS) transport",
+                    creds.mechanism.as_str()
+                )));
             }
         }
         let stream = with_timeout::<T, _>(timeout, transport.connect(addr))
@@ -118,6 +127,7 @@ impl<T: Transport> Broker<T> {
             stream,
             conn: Connection::new(StrBytes::from_string(client_id.to_owned())),
             versions: BTreeMap::new(),
+            auth_refresh_at: None,
         };
 
         // `ApiVersions` first, as every client does: an unsupported version
@@ -187,24 +197,59 @@ impl<T: Transport> Broker<T> {
         match credentials.mechanism {
             SaslMechanism::Plain => {
                 let msg = try_plain_message(credentials).map_err(|e| Error::Sasl(e.to_string()))?;
-                self.sasl_exchange(msg, addr, timeout).await?;
+                let (_, lifetime_ms) = self.sasl_exchange(msg, addr, timeout).await?;
+                self.record_auth_lifetime(lifetime_ms);
             }
             SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512 => {
                 let nonce = Self::scram_nonce()?;
                 let (mut exchange, client_first) = ScramExchange::start(credentials, &nonce);
-                let server_first = self.sasl_exchange(client_first, addr, timeout).await?;
+                let (server_first, _) = self.sasl_exchange(client_first, addr, timeout).await?;
                 let client_final = exchange
                     .client_final(&server_first)
                     .map_err(|e| Error::Sasl(e.to_string()))?;
-                let server_final = self.sasl_exchange(client_final, addr, timeout).await?;
+                let (server_final, lifetime_ms) =
+                    self.sasl_exchange(client_final, addr, timeout).await?;
                 // Verifying is what proves the peer knows the password. A
                 // client that skips it authenticates to anyone.
                 exchange
                     .verify(&server_final)
                     .map_err(|e| Error::Sasl(e.to_string()))?;
+                self.record_auth_lifetime(lifetime_ms);
+            }
+            SaslMechanism::OAuthBearer => {
+                let token = credentials
+                    .resolve_oauth_token()
+                    .map_err(|e| Error::Sasl(e.to_string()))?;
+                let msg = try_oauthbearer_message(&token).map_err(|e| Error::Sasl(e.to_string()))?;
+                let (server_reply, lifetime_ms) = self.sasl_exchange(msg, addr, timeout).await?;
+                if !server_reply.is_empty() {
+                    // RFC 7628 §3.2.2: a non-empty challenge carries a JSON
+                    // error object. Acknowledge with a single 0x01 byte so the
+                    // broker terminates the SASL exchange cleanly, then fail.
+                    let detail = String::from_utf8_lossy(&server_reply).into_owned();
+                    let _ = self.sasl_exchange(vec![0x01], addr, timeout).await;
+                    return Err(Error::Sasl(format!(
+                        "OAUTHBEARER server rejected token: {detail}"
+                    )));
+                }
+                self.record_auth_lifetime(lifetime_ms);
             }
         }
         Ok(())
+    }
+
+    fn record_auth_lifetime(&mut self, lifetime_ms: i64) {
+        if lifetime_ms > 0 {
+            let ms = u64::try_from(lifetime_ms).unwrap_or(0);
+            // Refresh at 80% of broker-advertised session lifetime (KIP-368).
+            let refresh_ms = (ms.saturating_mul(8) / 10).max(1);
+            self.auth_refresh_at = Instant::now().checked_add(Duration::from_millis(refresh_ms));
+        }
+    }
+
+    pub(crate) fn is_auth_expired(&self) -> bool {
+        self.auth_refresh_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     async fn sasl_exchange(
@@ -212,7 +257,7 @@ impl<T: Transport> Broker<T> {
         bytes: Vec<u8>,
         addr: &str,
         timeout: Duration,
-    ) -> Result<Bytes> {
+    ) -> Result<(Bytes, i64)> {
         let mut req = SaslAuthenticateRequest::default();
         req.auth_bytes = Bytes::from(bytes);
         let resp: SaslAuthenticateResponse =
@@ -228,7 +273,7 @@ impl<T: Transport> Broker<T> {
                 |m| m.to_string(),
             )));
         }
-        Ok(resp.auth_bytes)
+        Ok((resp.auth_bytes, resp.session_lifetime_ms))
     }
 
     /// A cryptographically random SCRAM client nonce (192 bits of OS CSPRNG
@@ -1123,8 +1168,10 @@ impl<T: Transport> Cluster<T> {
     }
 
     async fn take_broker_entry(&mut self, addr: &str) -> Result<(String, Broker<T>)> {
-        if let Some(entry) = self.conns.remove_entry(addr) {
-            return Ok(entry);
+        if let Some((key, broker)) = self.conns.remove_entry(addr) {
+            if !(broker.in_flight() == 0 && broker.is_auth_expired()) {
+                return Ok((key, broker));
+            }
         }
         let broker = Broker::<T>::connect(
             &self.transport,
@@ -1138,8 +1185,10 @@ impl<T: Transport> Cluster<T> {
     }
 
     async fn take_coordinator_broker_entry(&mut self, addr: &str) -> Result<(String, Broker<T>)> {
-        if let Some(entry) = self.coordinator_conns.remove_entry(addr) {
-            return Ok(entry);
+        if let Some((key, broker)) = self.coordinator_conns.remove_entry(addr) {
+            if !(broker.in_flight() == 0 && broker.is_auth_expired()) {
+                return Ok((key, broker));
+            }
         }
         let broker = Broker::<T>::connect(
             &self.transport,

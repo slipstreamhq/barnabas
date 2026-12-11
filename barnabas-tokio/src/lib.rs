@@ -37,7 +37,9 @@ pub use barnabas_client::{
 /// SASL works on either runtime — it is the client's business, not the
 /// socket's — so the bindings re-export it too. Without this a caller had to
 /// depend on `barnabas-client` directly just to name a password.
-pub use barnabas_client::{Credentials, SaslMechanism, StartOffset};
+pub use barnabas_client::{
+    Credentials, OAuthToken, OAuthTokenProvider, SaslMechanism, StartOffset,
+};
 pub use barnabas_core::{Disposition, ErrorCode, IsolationLevel, Partitioner};
 
 /// Idle time before the first TCP keepalive probe is sent.

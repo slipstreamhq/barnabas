@@ -125,6 +125,10 @@ pub struct ProducerRecord {
     pub value: Option<Bytes>,
     /// Milliseconds since the epoch. `None` means "now".
     pub timestamp: Option<i64>,
+    /// Ordered magic-2 record headers `(key, optional_value)` (KIP-82).
+    /// Duplicate keys, empty keys/values, and `None` (null) values are
+    /// preserved in wire order.
+    pub headers: Vec<(Bytes, Option<Bytes>)>,
 }
 
 impl ProducerRecord {
@@ -134,7 +138,32 @@ impl ProducerRecord {
             key,
             value,
             timestamp: None,
+            headers: Vec::new(),
         }
+    }
+
+    /// Set an explicit millisecond epoch timestamp on this record.
+    #[must_use]
+    pub fn with_timestamp(mut self, timestamp: i64) -> Self {
+        self.timestamp = Some(timestamp);
+        self
+    }
+
+    /// Append a record header `(key, optional_value)`.
+    #[must_use]
+    pub fn with_header(mut self, key: impl Into<Bytes>, value: Option<Bytes>) -> Self {
+        self.headers.push((key.into(), value));
+        self
+    }
+
+    /// Append multiple record headers in order.
+    #[must_use]
+    pub fn with_headers(
+        mut self,
+        headers: impl IntoIterator<Item = (Bytes, Option<Bytes>)>,
+    ) -> Self {
+        self.headers.extend(headers);
+        self
     }
 }
 
@@ -1183,8 +1212,14 @@ impl<T: Transport> Producer<T> {
         record: ProducerRecord,
     ) -> Result<()> {
         self.state.check_can_produce().map_err(Error::Producer)?;
+        let header_bytes: usize = record
+            .headers
+            .iter()
+            .map(|(k, v)| k.len() + v.as_ref().map_or(0, Bytes::len) + 4)
+            .sum();
         let bytes = record.key.as_ref().map_or(0, bytes::Bytes::len)
             + record.value.as_ref().map_or(0, bytes::Bytes::len)
+            + header_bytes
             + RECORD_OVERHEAD;
 
         let track_linger = !self.linger.is_zero();
@@ -1943,17 +1978,41 @@ impl<T: Transport> Producer<T> {
             transactional: self.transactional_id.is_some(),
             compression: self.compression,
         };
-        self.encoder
-            .encode_iter(
-                records.map(|r| RecordInput {
-                    key: r.key.as_deref(),
-                    value: r.value.as_deref(),
-                    timestamp: r.timestamp.unwrap_or(now),
-                    headers: &[],
-                }),
-                meta,
-            )
-            .map_err(Error::Core)
+        let has_headers = records.clone().any(|r| !r.headers.is_empty());
+        if !has_headers {
+            return self
+                .encoder
+                .encode_iter(
+                    records.map(|r| RecordInput {
+                        key: r.key.as_deref(),
+                        value: r.value.as_deref(),
+                        timestamp: r.timestamp.unwrap_or(now),
+                        headers: &[],
+                    }),
+                    meta,
+                )
+                .map_err(Error::Core);
+        }
+
+        let mut flat_headers: Vec<(&'a [u8], Option<&'a [u8]>)> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for r in records.clone() {
+            let start = flat_headers.len();
+            for (k, v) in &r.headers {
+                flat_headers.push((k.as_ref(), v.as_deref()));
+            }
+            ranges.push((start, flat_headers.len()));
+        }
+        let inputs: Vec<RecordInput<'_>> = records
+            .zip(ranges)
+            .map(|(r, (start, end))| RecordInput {
+                key: r.key.as_deref(),
+                value: r.value.as_deref(),
+                timestamp: r.timestamp.unwrap_or(now),
+                headers: &flat_headers[start..end],
+            })
+            .collect();
+        self.encoder.encode(&inputs, meta).map_err(Error::Core)
     }
 
     /// One request carrying every partition this broker leads, taking each
@@ -2018,6 +2077,27 @@ mod tests {
     fn producer_records_have_no_sequence_field() {
         let r = ProducerRecord::new(Some(Bytes::from_static(b"k")), None);
         assert_eq!(r.key.as_deref(), Some(&b"k"[..]));
+    }
+
+    #[test]
+    fn producer_record_builder_sets_timestamp_and_headers() {
+        let r = ProducerRecord::new(
+            Some(Bytes::from_static(b"k")),
+            Some(Bytes::from_static(b"v")),
+        )
+        .with_timestamp(1_700_000_000_000)
+        .with_header(Bytes::from_static(b"dup"), Some(Bytes::from_static(b"1")))
+        .with_headers([
+            (Bytes::from_static(b"dup"), Some(Bytes::from_static(b"2"))),
+            (Bytes::from_static(b"null"), None),
+            (Bytes::from_static(b"empty"), Some(Bytes::new())),
+        ]);
+        assert_eq!(r.timestamp, Some(1_700_000_000_000));
+        assert_eq!(r.headers.len(), 4);
+        assert_eq!(r.headers[0], (Bytes::from_static(b"dup"), Some(Bytes::from_static(b"1"))));
+        assert_eq!(r.headers[1], (Bytes::from_static(b"dup"), Some(Bytes::from_static(b"2"))));
+        assert_eq!(r.headers[2], (Bytes::from_static(b"null"), None));
+        assert_eq!(r.headers[3], (Bytes::from_static(b"empty"), Some(Bytes::new())));
     }
 
     /// Regression test (#1): encoding a batch spanning `i32::MAX` must wrap

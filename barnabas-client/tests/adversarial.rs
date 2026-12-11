@@ -2927,3 +2927,351 @@ fn dead_controller_rediscovers_and_succeeds_in_admin() {
     assert_eq!(j.count(ApiKey::DeleteTopics), 1);
     assert!(j.count(ApiKey::Metadata) >= 2);
 }
+
+/// Produce record headers (KIP-82): verify duplicate keys, null header values,
+/// empty header values, UTF-8 keys/values, and headerless fast-path batches all
+/// survive wire encoding across both `Producer::send` and `Producer::produce`.
+#[test]
+fn produce_headers_round_trip_through_send_and_produce() {
+    sim::start(Vec::new());
+
+    let expected_rich = vec![
+        (Bytes::from_static(b"dup"), Some(Bytes::from_static(b"1"))),
+        (Bytes::from_static(b"dup"), Some(Bytes::from_static(b"2"))),
+        (Bytes::from_static(b"null-h"), None),
+        (Bytes::from_static(b"empty-h"), Some(Bytes::new())),
+        (
+            Bytes::from_static(b"trace"),
+            Some(Bytes::from_static("café".as_bytes())),
+        ),
+    ];
+
+    drive(async {
+        let mut producer = Producer::<Sim>::idempotent(Sim, &bootstrap(), "sim-hdr")
+            .await
+            .expect("producer");
+
+        // Batch 1: headerless fast-path via `send`.
+        let plain = vec![ProducerRecord::new(
+            Some(Bytes::from_static(b"k0")),
+            Some(Bytes::from_static(b"v0")),
+        )];
+        producer.send("t", 0, &plain).await.expect("send plain");
+
+        // Batch 2: mixed headerless + rich headers via `send`.
+        let mixed = vec![
+            ProducerRecord::new(Some(Bytes::from_static(b"k1")), Some(Bytes::from_static(b"v1"))),
+            ProducerRecord::new(Some(Bytes::from_static(b"k2")), Some(Bytes::from_static(b"v2")))
+                .with_headers(expected_rich.clone()),
+        ];
+        producer.send("t", 0, &mixed).await.expect("send mixed");
+
+        // Batch 3: staged accumulator via `produce_to` + `flush`.
+        producer
+            .produce_to(
+                "t",
+                0,
+                ProducerRecord::new(None, Some(Bytes::from_static(b"v3")))
+                    .with_header(Bytes::from_static(b"staged"), Some(Bytes::from_static(b"ok"))),
+            )
+            .await
+            .expect("produce_to");
+        producer.flush().await.expect("flush");
+    });
+
+    let j = journal();
+    assert_eq!(j.produced, vec![(0, 0, 1), (0, 1, 2), (0, 3, 1)]);
+    assert_eq!(j.produced_headers.len(), 4);
+    assert!(j.produced_headers[0].is_empty());
+    assert!(j.produced_headers[1].is_empty());
+    assert_eq!(j.produced_headers[2], expected_rich);
+    assert_eq!(
+        j.produced_headers[3],
+        vec![(
+            Bytes::from_static(b"staged"),
+            Some(Bytes::from_static(b"ok"))
+        )]
+    );
+}
+
+/// KIP-345 static group membership:
+/// 1. `group_instance_id` propagates on `JoinGroup`, `SyncGroup`, `Heartbeat`,
+///    `OffsetCommit`, `TxnOffsetCommit`, and `LeaveGroup`.
+/// 2. Receiving `FENCED_INSTANCE_ID` (82) revokes local partitions via
+///    `RebalanceListener::on_revoked` exactly once, clears positions, surfaces
+///    fatal code 82, and stays permanently fenced on subsequent `heartbeat()` /
+///    `commit()` calls instead of sending a ping-pong `JoinGroup`.
+#[test]
+fn kip345_static_group_membership_propagates_instance_id_and_fences_fatally() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct RecordingListener {
+        revoked: Rc<RefCell<Vec<Vec<barnabas_core::group::TopicPartition>>>>,
+    }
+    impl barnabas_client::RebalanceListener for RecordingListener {
+        fn on_assigned(&mut self, _partitions: &[barnabas_core::group::TopicPartition]) {}
+        fn on_revoked(&mut self, partitions: &[barnabas_core::group::TopicPartition]) {
+            self.revoked.borrow_mut().push(partitions.to_vec());
+        }
+    }
+
+    sim::start(Vec::new());
+    let revoked = Rc::new(RefCell::new(Vec::new()));
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::builder(Sim)
+            .bootstrap(bootstrap())
+            .client_id("sim-static")
+            .group_instance_id("static-w1")
+            .isolation(barnabas_core::IsolationLevel::ReadCommitted)
+            .build()
+            .await
+            .expect("static consumer");
+        consumer.set_prefetch(false);
+        consumer.set_rebalance_listener(Box::new(RecordingListener {
+            revoked: Rc::clone(&revoked),
+        }));
+
+        sim::push_join(0, 1, "static-w1-m1", "other");
+        sim::push_sync(0, vec![0, 1]);
+        consumer
+            .subscribe(
+                "g-static",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::CooperativeStickyAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe");
+        assert!(consumer.heartbeat().await.expect("initial join"));
+        assert_eq!(consumer.position_of("t", 0), Some(0));
+        assert_eq!(consumer.position_of("t", 1), Some(0));
+
+        // Verify GroupMetadata exposes group_instance_id and propagates to TxnOffsetCommit.
+        let meta = consumer.group_metadata().expect("stable group metadata");
+        assert_eq!(meta.group_instance_id(), Some("static-w1"));
+
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        let mut txn_offsets = std::collections::BTreeMap::new();
+        txn_offsets.insert(barnabas_core::group::TopicPartition::new("t", 0), 3);
+        producer
+            .send_offsets_to_transaction(&txn_offsets, &meta)
+            .await
+            .expect("TxnOffsetCommit with group_instance_id");
+        producer.commit_transaction().await.expect("commit txn");
+
+        // Regular OffsetCommit carries group_instance_id.
+        consumer.seek_to("t", 0, 5);
+        consumer.commit().await.expect("OffsetCommit");
+
+        // Healthy heartbeat carries group_instance_id, then next heartbeat fences us (code 82).
+        sim::push_heartbeat(0);
+        assert!(!consumer.heartbeat().await.expect("healthy heartbeat"));
+        sim::push_heartbeat(82); // FENCED_INSTANCE_ID
+        let err = consumer
+            .heartbeat()
+            .await
+            .expect_err("FENCED_INSTANCE_ID must fail fatally");
+        assert!(matches!(
+            err,
+            barnabas_client::Error::Broker {
+                code: 82,
+                disposition: barnabas_core::Disposition::Fatal,
+                ..
+            }
+        ));
+        assert_eq!(consumer.position_of("t", 0), None);
+        assert_eq!(consumer.position_of("t", 1), None);
+        assert!(consumer.group_metadata().is_none());
+
+        // Subsequent heartbeat/commit MUST fail immediately with fatal 82 without rejoining.
+        let err2 = consumer
+            .heartbeat()
+            .await
+            .expect_err("sticky-fenced consumer must stay fenced");
+        assert!(matches!(err2, barnabas_client::Error::Broker { code: 82, .. }));
+        let err3 = consumer
+            .commit()
+            .await
+            .expect_err("sticky-fenced consumer must refuse commit");
+        assert!(matches!(err3, barnabas_client::Error::Broker { code: 82, .. }));
+
+        // Clean unsubscribe of a non-fenced static member sends LeaveGroup with group_instance_id.
+        let mut consumer2 = barnabas_client::Consumer::<Sim>::builder(Sim)
+            .bootstrap(bootstrap())
+            .client_id("sim-static-2")
+            .group_instance_id("static-w2")
+            .build()
+            .await
+            .expect("static consumer 2");
+        consumer2.set_prefetch(false);
+        sim::push_join(0, 2, "static-w2-m2", "other");
+        sim::push_sync(0, vec![2]);
+        consumer2
+            .subscribe(
+                "g-static",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::RangeAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe 2");
+        assert!(consumer2.heartbeat().await.expect("join 2"));
+        consumer2.unsubscribe().await.expect("unsubscribe 2");
+    });
+
+    assert_eq!(
+        revoked.borrow().len(),
+        1,
+        "on_revoked must fire exactly once on FENCED_INSTANCE_ID"
+    );
+    assert_eq!(revoked.borrow()[0].len(), 2);
+
+    let j = journal();
+    assert_eq!(
+        j.join_instance_ids,
+        vec![Some("static-w1".to_owned()), Some("static-w2".to_owned())],
+        "fenced consumer must NOT emit a ping-pong JoinGroup"
+    );
+    assert_eq!(
+        j.sync_instance_ids,
+        vec![Some("static-w1".to_owned()), Some("static-w2".to_owned())]
+    );
+    assert_eq!(
+        j.heartbeat_instance_ids,
+        vec![Some("static-w1".to_owned()), Some("static-w1".to_owned())]
+    );
+    assert_eq!(j.offset_commit_instance_ids, vec![Some("static-w1".to_owned())]);
+    assert_eq!(
+        j.txn_offset_commit_instance_ids,
+        vec![Some("static-w1".to_owned())]
+    );
+    assert_eq!(j.leave_instance_ids, vec![Some("static-w2".to_owned())]);
+}
+
+/// `SASL/OAUTHBEARER` (RFC 7628 + KIP-255 + KIP-368):
+/// 1. Refused on unencrypted transport (`Sim`).
+/// 2. Succeeds over TLS (`EncryptedSim`) with static token + extensions.
+/// 3. Handles RFC 7628 §3.2.2 JSON error challenge by acknowledging with `\x01`
+///    and returning `Error::Sasl` containing the server's error JSON.
+/// 4. Evicts idle connections past 80% of `session_lifetime_ms` and invokes
+///    `OAuthTokenProvider` to fetch a fresh token on reconnect.
+#[test]
+fn oauthbearer_enforces_tls_handles_rfc7628_error_challenge_and_refreshes_on_session_expiry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // 1. Cleartext transport MUST refuse OAUTHBEARER before sending bytes.
+    sim::start(Vec::new());
+    drive(async {
+        let err = barnabas_client::Cluster::connect_with_credentials(
+            Sim,
+            &bootstrap(),
+            "sim-oauth-clear",
+            Some(barnabas_client::Credentials::oauthbearer("tok.1.2")),
+        )
+        .await
+        .err()
+        .expect("OAUTHBEARER over cleartext must be refused");
+        assert!(
+            matches!(err, barnabas_client::Error::Sasl(_)),
+            "expected Error::Sasl, got {err}"
+        );
+    });
+    assert!(journal().requests.is_empty());
+
+    // 2. EncryptedSim with static token + SASL extension succeeds.
+    sim::start(Vec::new());
+    drive(async {
+        let mut exts = std::collections::BTreeMap::new();
+        exts.insert("logicalCluster".to_owned(), "lkc-99".to_owned());
+        let mut cluster = barnabas_client::Cluster::connect_with_credentials(
+            sim::EncryptedSim,
+            &bootstrap(),
+            "sim-oauth-tls",
+            Some(barnabas_client::Credentials::oauthbearer_with_extensions(
+                "tok-static",
+                exts,
+            )),
+        )
+        .await
+        .expect("OAUTHBEARER over TLS must succeed");
+        cluster.refresh_metadata("t").await.expect("metadata");
+    });
+    let j = journal();
+    assert_eq!(
+        j.oauth_auth_bytes,
+        vec![Bytes::from_static(
+            b"n,,\x01auth=Bearer tok-static\x01logicalCluster=lkc-99\x01\x01"
+        )]
+    );
+
+    // 3. RFC 7628 §3.2.2 non-empty JSON error challenge sends `\x01` and fails cleanly.
+    sim::start(Vec::new());
+    sim::set_oauth_error_challenge(Some(r#"{"status":"invalid_token","scope":"kafka"}"#));
+    drive(async {
+        let err = barnabas_client::Cluster::connect_with_credentials(
+            sim::EncryptedSim,
+            &bootstrap(),
+            "sim-oauth-err",
+            Some(barnabas_client::Credentials::oauthbearer("expired-tok")),
+        )
+        .await
+        .err()
+        .expect("JSON error challenge must fail authentication");
+        match err {
+            barnabas_client::Error::Sasl(msg) => {
+                assert!(
+                    msg.contains("invalid_token"),
+                    "error should carry server JSON detail, got: {msg}"
+                );
+            }
+            other => panic!("expected Error::Sasl, got {other}"),
+        }
+    });
+    let j = journal();
+    assert_eq!(
+        j.oauth_auth_bytes,
+        vec![
+            Bytes::from_static(b"n,,\x01auth=Bearer expired-tok\x01\x01"),
+            Bytes::from_static(b"\x01"),
+        ]
+    );
+
+    // 4. KIP-368 session_lifetime_ms triggers automatic idle-connection refresh
+    //    via OAuthTokenProvider.
+    sim::start(Vec::new());
+    sim::set_sasl_session_lifetime_ms(20);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let provider: barnabas_client::OAuthTokenProvider = Arc::new(move || {
+        let n = calls_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(barnabas_client::OAuthToken::new(format!("tok-gen-{n}")))
+    });
+    drive(async {
+        let mut cluster = barnabas_client::Cluster::connect_with_credentials(
+            sim::EncryptedSim,
+            &bootstrap(),
+            "sim-oauth-refresh",
+            Some(barnabas_client::Credentials::oauthbearer_provider(provider)),
+        )
+        .await
+        .expect("initial oauth connect");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Wait past 80% of 20ms (~16ms), then issue a request — must reconnect & refresh.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        cluster.refresh_metadata("t").await.expect("metadata after refresh");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    });
+    let j = journal();
+    assert_eq!(
+        j.oauth_auth_bytes,
+        vec![
+            Bytes::from_static(b"n,,\x01auth=Bearer tok-gen-1\x01\x01"),
+            Bytes::from_static(b"n,,\x01auth=Bearer tok-gen-2\x01\x01"),
+        ]
+    );
+}

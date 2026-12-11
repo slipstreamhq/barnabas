@@ -23,6 +23,9 @@
 //! this uses — the older raw-bytes-on-the-socket form is not supported and
 //! should not be.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq as _;
@@ -44,6 +47,9 @@ pub enum SaslMechanism {
     ScramSha256,
     /// Salted challenge-response, SHA-512.
     ScramSha512,
+    /// Bearer token authentication (RFC 7628 / KIP-255). **Sends a bearer
+    /// token in the clear** — pair it with TLS.
+    OAuthBearer,
 }
 
 impl SaslMechanism {
@@ -54,41 +60,106 @@ impl SaslMechanism {
             Self::Plain => "PLAIN",
             Self::ScramSha256 => "SCRAM-SHA-256",
             Self::ScramSha512 => "SCRAM-SHA-512",
+            Self::OAuthBearer => "OAUTHBEARER",
         }
     }
 
-    /// Whether using this without TLS discloses the password itself.
+    /// Whether using this without TLS discloses the secret/token itself.
     ///
-    /// True only for `PLAIN`. SCRAM never sends the password, though an
-    /// unencrypted exchange is still worth avoiding.
+    /// True for `PLAIN` and `OAUTHBEARER`. SCRAM never sends the password,
+    /// though an unencrypted exchange is still worth avoiding.
     #[must_use]
     pub fn requires_encryption(self) -> bool {
-        matches!(self, Self::Plain)
+        matches!(self, Self::Plain | Self::OAuthBearer)
     }
 }
 
-/// A username and password, and the mechanism to present them with.
+/// Bearer token and optional SASL extensions for `SASL/OAUTHBEARER`
+/// (RFC 7628 / KIP-255).
+#[derive(Clone)]
+pub struct OAuthToken {
+    /// Raw bearer token (for example a compact JWT or AWS MSK IAM token).
+    pub token: String,
+    /// Optional SASL key/value extensions (keys must be ASCII letters per
+    /// RFC 7628 §3.1 and must not equal `"auth"`).
+    pub extensions: BTreeMap<String, String>,
+}
+
+impl OAuthToken {
+    /// Create a bearer token with no SASL extensions.
+    #[must_use]
+    pub fn new(token: impl Into<String>) -> Self {
+        Self {
+            token: token.into(),
+            extensions: BTreeMap::new(),
+        }
+    }
+
+    /// Attach a SASL extension key/value pair (for example `logicalCluster`
+    /// or `identityPoolId`).
+    #[must_use]
+    pub fn with_extension(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extensions.insert(key.into(), value.into());
+        self
+    }
+}
+
+impl Drop for OAuthToken {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        for val in self.extensions.values_mut() {
+            val.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for OAuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthToken")
+            .field("token", &"<redacted>")
+            .field(
+                "extension_keys",
+                &self.extensions.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// Callback supplying a fresh [`OAuthToken`] on connect and whenever a
+/// broker's `SaslAuthenticateResponse.session_lifetime_ms` expires.
+pub type OAuthTokenProvider =
+    Arc<dyn Fn() -> std::result::Result<OAuthToken, String> + Send + Sync>;
+
+/// Credentials for SASL authentication (`PLAIN`, `SCRAM-SHA-256`,
+/// `SCRAM-SHA-512`, or `OAUTHBEARER`).
 #[derive(Clone)]
 pub struct Credentials {
     pub mechanism: SaslMechanism,
     pub username: String,
     pub password: String,
+    oauth_extensions: BTreeMap<String, String>,
+    oauth_provider: Option<OAuthTokenProvider>,
 }
 
 impl Drop for Credentials {
     fn drop(&mut self) {
         self.password.zeroize();
+        for val in self.oauth_extensions.values_mut() {
+            val.zeroize();
+        }
     }
 }
 
 impl std::fmt::Debug for Credentials {
-    /// Never prints the password. A `Debug` that leaks a credential into a log
-    /// is a security bug that looks like a convenience.
+    /// Never prints passwords, tokens, or extension values. A `Debug` that
+    /// leaks a credential into a log is a security bug that looks like a
+    /// convenience.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
             .field("mechanism", &self.mechanism)
             .field("username", &self.username)
             .field("password", &"<redacted>")
+            .field("has_oauth_provider", &self.oauth_provider.is_some())
             .finish()
     }
 }
@@ -101,6 +172,8 @@ impl Credentials {
             mechanism: SaslMechanism::Plain,
             username: username.into(),
             password: password.into(),
+            oauth_extensions: BTreeMap::new(),
+            oauth_provider: None,
         }
     }
 
@@ -110,6 +183,8 @@ impl Credentials {
             mechanism: SaslMechanism::ScramSha256,
             username: username.into(),
             password: password.into(),
+            oauth_extensions: BTreeMap::new(),
+            oauth_provider: None,
         }
     }
 
@@ -119,7 +194,64 @@ impl Credentials {
             mechanism: SaslMechanism::ScramSha512,
             username: username.into(),
             password: password.into(),
+            oauth_extensions: BTreeMap::new(),
+            oauth_provider: None,
         }
+    }
+
+    /// `OAUTHBEARER` with a static bearer token (RFC 7628 / KIP-255).
+    /// **Requires an encrypted (TLS) transport.**
+    ///
+    /// For long-lived clients against token-expiring brokers (such as AWS MSK
+    /// IAM or OIDC clusters), prefer [`Self::oauthbearer_provider`] so
+    /// reconnects and `session_lifetime_ms` refreshes always present a fresh
+    /// token.
+    #[must_use]
+    pub fn oauthbearer(token: impl Into<String>) -> Self {
+        Self::oauthbearer_with_extensions(token, BTreeMap::new())
+    }
+
+    /// `OAUTHBEARER` with a static bearer token and SASL extensions.
+    #[must_use]
+    pub fn oauthbearer_with_extensions(
+        token: impl Into<String>,
+        extensions: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            mechanism: SaslMechanism::OAuthBearer,
+            username: String::new(),
+            password: token.into(),
+            oauth_extensions: extensions,
+            oauth_provider: None,
+        }
+    }
+
+    /// `OAUTHBEARER` backed by a dynamic token-provider callback invoked on
+    /// every connection and whenever `session_lifetime_ms` expires.
+    #[must_use]
+    pub fn oauthbearer_provider(provider: OAuthTokenProvider) -> Self {
+        Self {
+            mechanism: SaslMechanism::OAuthBearer,
+            username: String::new(),
+            password: String::new(),
+            oauth_extensions: BTreeMap::new(),
+            oauth_provider: Some(provider),
+        }
+    }
+
+    /// Resolve the current [`OAuthToken`] (calling the provider if configured,
+    /// or returning the static token).
+    ///
+    /// # Errors
+    /// [`SaslError::Provider`] if the configured token provider returns an error.
+    pub fn resolve_oauth_token(&self) -> Result<OAuthToken, SaslError> {
+        if let Some(provider) = &self.oauth_provider {
+            return provider().map_err(SaslError::Provider);
+        }
+        Ok(OAuthToken {
+            token: self.password.clone(),
+            extensions: self.oauth_extensions.clone(),
+        })
     }
 }
 
@@ -132,6 +264,8 @@ pub enum SaslError {
     Malformed(String),
     #[error("the server's signature did not verify — the peer does not know the password")]
     ServerSignature,
+    #[error("the OAuth token provider failed: {0}")]
+    Provider(String),
 }
 
 /// PLAIN's single message: `authzid \0 authcid \0 password`, with an empty
@@ -159,6 +293,58 @@ pub fn try_plain_message(credentials: &Credentials) -> Result<Vec<u8>, SaslError
         ));
     }
     Ok(plain_message(credentials))
+}
+
+/// Validated `SASL/OAUTHBEARER` client initial response (RFC 7628 §3.1):
+/// `n,,\x01auth=Bearer <token>\x01[<k>=<v>\x01...]\x01`.
+///
+/// Rejects empty tokens, control characters / `\x01` separator injection,
+/// reserved `"auth"` extension keys, and non-ASCII-letter extension keys.
+///
+/// # Errors
+/// [`SaslError::Malformed`] if the token or any extension violates RFC 7628.
+pub fn try_oauthbearer_message(oauth: &OAuthToken) -> Result<Vec<u8>, SaslError> {
+    if oauth.token.is_empty()
+        || !oauth
+            .token
+            .bytes()
+            .all(|b| (0x21..=0x7E).contains(&b))
+    {
+        return Err(SaslError::Malformed(
+            "OAUTHBEARER token must be non-empty printable US-ASCII with no whitespace or control characters"
+                .to_owned(),
+        ));
+    }
+    for (k, v) in &oauth.extensions {
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(SaslError::Malformed(format!(
+                "OAUTHBEARER extension key `{k}` must contain only ASCII letters"
+            )));
+        }
+        if k.eq_ignore_ascii_case("auth") {
+            return Err(SaslError::Malformed(
+                "OAUTHBEARER extension key must not be reserved `auth`".to_owned(),
+            ));
+        }
+        if !v.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            return Err(SaslError::Malformed(format!(
+                "OAUTHBEARER extension `{k}` value contains disallowed whitespace or control characters"
+            )));
+        }
+    }
+
+    let mut out = Vec::with_capacity(18 + oauth.token.len());
+    out.extend_from_slice(b"n,,\x01auth=Bearer ");
+    out.extend_from_slice(oauth.token.as_bytes());
+    out.push(0x01);
+    for (k, v) in &oauth.extensions {
+        out.extend_from_slice(k.as_bytes());
+        out.push(b'=');
+        out.extend_from_slice(v.as_bytes());
+        out.push(0x01);
+    }
+    out.push(0x01);
+    Ok(out)
 }
 
 // ── SCRAM (RFC 5802) ─────────────────────────────────────────────────────────
@@ -462,7 +648,71 @@ mod tests {
     #[test]
     fn only_plain_discloses_the_password() {
         assert!(SaslMechanism::Plain.requires_encryption());
+        assert!(SaslMechanism::OAuthBearer.requires_encryption());
         assert!(!SaslMechanism::ScramSha256.requires_encryption());
+        assert!(!SaslMechanism::ScramSha512.requires_encryption());
+        assert_eq!(SaslMechanism::OAuthBearer.as_str(), "OAUTHBEARER");
+    }
+
+    #[test]
+    fn oauthbearer_wire_format_validation_redaction_and_provider() {
+        let plain_tok = OAuthToken::new("eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyIn0.");
+        assert_eq!(
+            try_oauthbearer_message(&plain_tok).unwrap(),
+            b"n,,\x01auth=Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyIn0.\x01\x01"
+        );
+
+        let ext_tok = OAuthToken::new("tok-123")
+            .with_extension("logicalCluster", "lkc-42")
+            .with_extension("identityPoolId", "pool-9");
+        assert_eq!(
+            try_oauthbearer_message(&ext_tok).unwrap(),
+            b"n,,\x01auth=Bearer tok-123\x01identityPoolId=pool-9\x01logicalCluster=lkc-42\x01\x01"
+        );
+
+        // RFC 7628 §3.1 validation rejects empty/control/whitespace tokens & bad extensions.
+        assert!(try_oauthbearer_message(&OAuthToken::new("")).is_err());
+        assert!(try_oauthbearer_message(&OAuthToken::new("bad token")).is_err());
+        assert!(try_oauthbearer_message(&OAuthToken::new("bad\x01token")).is_err());
+        assert!(try_oauthbearer_message(&OAuthToken::new("ok").with_extension("", "v")).is_err());
+        assert!(
+            try_oauthbearer_message(&OAuthToken::new("ok").with_extension("k1", "v")).is_err()
+        );
+        assert!(
+            try_oauthbearer_message(&OAuthToken::new("ok").with_extension("auth", "v")).is_err()
+        );
+        assert!(
+            try_oauthbearer_message(&OAuthToken::new("ok").with_extension("AUTH", "v")).is_err()
+        );
+        assert!(
+            try_oauthbearer_message(&OAuthToken::new("ok").with_extension("k", "v\x01bad"))
+                .is_err()
+        );
+        assert!(
+            try_oauthbearer_message(&OAuthToken::new("ok").with_extension("k", "v bad")).is_err()
+        );
+
+        // Debug never leaks tokens or extension values.
+        let tok_dbg = format!("{ext_tok:?}");
+        assert!(!tok_dbg.contains("tok-123"));
+        assert!(!tok_dbg.contains("lkc-42"));
+        assert!(tok_dbg.contains("redacted"));
+
+        let creds_dbg = format!("{:?}", Credentials::oauthbearer("super-secret-jwt"));
+        assert!(!creds_dbg.contains("super-secret-jwt"));
+        assert!(creds_dbg.contains("redacted"));
+
+        // Dynamic token provider resolves and propagates errors.
+        let ok_provider: OAuthTokenProvider = Arc::new(|| Ok(OAuthToken::new("dynamic-tok")));
+        let creds = Credentials::oauthbearer_provider(ok_provider);
+        assert_eq!(creds.resolve_oauth_token().unwrap().token, "dynamic-tok");
+
+        let err_provider: OAuthTokenProvider = Arc::new(|| Err("idp unreachable".to_owned()));
+        let err_creds = Credentials::oauthbearer_provider(err_provider);
+        assert!(matches!(
+            err_creds.resolve_oauth_token(),
+            Err(SaslError::Provider(msg)) if msg.contains("idp unreachable")
+        ));
     }
 
     #[test]

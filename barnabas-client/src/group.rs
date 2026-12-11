@@ -102,9 +102,7 @@ pub struct GroupMetadata {
     pub(crate) group_id: String,
     pub(crate) generation_id: i32,
     pub(crate) member_id: String,
-    /// Static membership (KIP-345) is not implemented, so this is always
-    /// `None`. It is here because the field is on the wire and leaving it out
-    /// would mean changing this type later.
+    /// Static membership identity (KIP-345), when configured on the consumer.
     pub(crate) group_instance_id: Option<String>,
 }
 
@@ -114,6 +112,12 @@ impl GroupMetadata {
     #[must_use]
     pub fn group_id(&self) -> &str {
         &self.group_id
+    }
+
+    /// The static group instance id (KIP-345), if static membership is enabled.
+    #[must_use]
+    pub fn group_instance_id(&self) -> Option<&str> {
+        self.group_instance_id.as_deref()
     }
 }
 
@@ -206,6 +210,8 @@ pub struct ClassicProtocol<A: ?Sized + Assignor = dyn Assignor> {
     member: GroupMember,
     assignor: Box<A>,
     coordinator: Option<String>,
+    group_instance_id: Option<String>,
+    fenced: bool,
     session_timeout_ms: i32,
     rebalance_timeout_ms: i32,
 }
@@ -244,6 +250,8 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
             member: GroupMember::new(group_id, topics).with_protocol(protocol),
             assignor,
             coordinator: None,
+            group_instance_id: None,
+            fenced: false,
             session_timeout_ms: 45_000,
             rebalance_timeout_ms: 300_000,
         }
@@ -252,6 +260,11 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
     #[must_use]
     pub fn member(&self) -> &GroupMember {
         &self.member
+    }
+
+    /// Configure KIP-345 static group membership (`group.instance.id`).
+    pub fn set_group_instance_id(&mut self, id: Option<String>) {
+        self.group_instance_id = id;
     }
 
     /// How long the coordinator waits for a heartbeat before removing us.
@@ -319,6 +332,10 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         req.session_timeout_ms = self.session_timeout_ms;
         req.rebalance_timeout_ms = self.rebalance_timeout_ms;
         req.member_id = StrBytes::from_string(self.member.member_id().to_owned());
+        req.group_instance_id = self
+            .group_instance_id
+            .as_ref()
+            .map(|id| StrBytes::from_string(id.clone()));
         req.protocol_type = StrBytes::from_static_str(CONSUMER_PROTOCOL);
         req.protocols = vec![protocol];
 
@@ -374,13 +391,19 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
                 resp.leader.as_str()
             );
         }
-        Ok(self.member.on_join(
+        let step = self.member.on_join(
             resp.error_code,
             resp.generation_id,
             resp.member_id.as_str(),
             resp.leader.as_str(),
             members,
-        ))
+        );
+        if resp.error_code == codes::FENCED_INSTANCE_ID {
+            self.fenced = true;
+            let _ = self.member.take_lost();
+            return crate::check("JoinGroup", resp.error_code).map(|()| step);
+        }
+        Ok(step)
     }
 
     async fn sync<T: Transport>(
@@ -407,6 +430,10 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         req.group_id = GroupId(StrBytes::from_string(self.member.group_id().to_owned()));
         req.generation_id = self.member.generation();
         req.member_id = StrBytes::from_string(self.member.member_id().to_owned());
+        req.group_instance_id = self
+            .group_instance_id
+            .as_ref()
+            .map(|id| StrBytes::from_string(id.clone()));
         req.protocol_type = Some(StrBytes::from_static_str(CONSUMER_PROTOCOL));
         req.protocol_name = Some(StrBytes::from_string(self.assignor.name().to_owned()));
         req.assignments = assignments;
@@ -443,6 +470,11 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
             );
         }
         let step = self.member.on_sync(resp.error_code, assigned);
+        if resp.error_code == codes::FENCED_INSTANCE_ID {
+            self.fenced = true;
+            let _ = self.member.take_lost();
+            return crate::check("SyncGroup", resp.error_code).map(|()| step);
+        }
         if std::env::var("BARNABAS_TRACE").is_ok() {
             eprintln!(
                 "[{}]   after: gen={} assignment={:?} lost={:?} step={:?}",
@@ -471,6 +503,10 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         req.group_id = GroupId(StrBytes::from_string(self.member.group_id().to_owned()));
         req.generation_id = self.member.generation();
         req.member_id = StrBytes::from_string(self.member.member_id().to_owned());
+        req.group_instance_id = self
+            .group_instance_id
+            .as_ref()
+            .map(|id| StrBytes::from_string(id.clone()));
 
         let resp: HeartbeatResponse = match cluster
             .call_coordinator(&addr, ApiKey::Heartbeat, 4, &req, COORDINATOR_TIMEOUT)
@@ -496,7 +532,13 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
                 self.member.generation()
             );
         }
-        Ok(self.member.on_heartbeat(resp.error_code))
+        let step = self.member.on_heartbeat(resp.error_code);
+        if resp.error_code == codes::FENCED_INSTANCE_ID {
+            self.fenced = true;
+            let _ = self.member.take_lost();
+            return crate::check("Heartbeat", resp.error_code).map(|()| step);
+        }
+        Ok(step)
     }
 
     /// Exponential, capped: 5 ms, 10, 20, … 250, 250, …
@@ -594,6 +636,13 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
 
 impl<T: Transport, A: ?Sized + Assignor> GroupProtocol<T> for ClassicProtocol<A> {
     async fn advance(&mut self, cluster: &mut Cluster<T>) -> Result<Membership> {
+        if self.fenced {
+            return Err(Error::Broker {
+                op: "GroupProtocol",
+                code: codes::FENCED_INSTANCE_ID,
+                disposition: barnabas_core::Disposition::Fatal,
+            });
+        }
         // Drain any pending revocations (for example from a fenced
         // `OffsetCommit`) BEFORE issuing `JoinGroup`, upholding
         // revoke-before-join.
@@ -664,7 +713,7 @@ impl<T: Transport, A: ?Sized + Assignor> GroupProtocol<T> for ClassicProtocol<A>
             group_id: self.member.group_id().to_owned(),
             generation_id: self.member.generation(),
             member_id: self.member.member_id().to_owned(),
-            group_instance_id: None,
+            group_instance_id: self.group_instance_id.clone(),
         })
     }
 
@@ -677,12 +726,14 @@ impl<T: Transport, A: ?Sized + Assignor> GroupProtocol<T> for ClassicProtocol<A>
     }
 
     async fn leave(&mut self, cluster: &mut Cluster<T>) -> Result<()> {
-        if self.member.member_id().is_empty() {
+        if self.fenced || self.member.member_id().is_empty() {
+            self.member.on_leave();
             return Ok(());
         }
         let addr = self.coordinator_addr(cluster).await?;
         let group_id = self.member.group_id().to_owned();
         let member_id = self.member.member_id().to_owned();
+        let group_instance_id = self.group_instance_id.clone();
 
         // A failure here costs a rebalance delay, not correctness: the
         // coordinator drops us at the session timeout anyway.
@@ -698,6 +749,9 @@ impl<T: Transport, A: ?Sized + Assignor> GroupProtocol<T> for ClassicProtocol<A>
                     if version >= 3 {
                         let mut member = MemberIdentity::default();
                         member.member_id = StrBytes::from_string(member_id.clone());
+                        member.group_instance_id = group_instance_id
+                            .as_ref()
+                            .map(|id| StrBytes::from_string(id.clone()));
                         req.members = vec![member];
                     } else {
                         req.member_id = StrBytes::from_string(member_id.clone());
@@ -718,6 +772,13 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         cluster: &mut Cluster<T>,
         offsets: &BTreeMap<TopicPartition, i64>,
     ) -> Result<()> {
+        if self.fenced {
+            return Err(Error::Broker {
+                op: "OffsetCommit",
+                code: codes::FENCED_INSTANCE_ID,
+                disposition: barnabas_core::Disposition::Fatal,
+            });
+        }
         if offsets.is_empty() {
             return Ok(());
         }
@@ -749,6 +810,10 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         req.group_id = GroupId(StrBytes::from_string(self.member.group_id().to_owned()));
         req.generation_id_or_member_epoch = self.member.generation();
         req.member_id = StrBytes::from_string(self.member.member_id().to_owned());
+        req.group_instance_id = self
+            .group_instance_id
+            .as_ref()
+            .map(|id| StrBytes::from_string(id.clone()));
         req.topics = by_topic
             .into_iter()
             .map(|(name, partitions)| {
@@ -815,6 +880,10 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
             }
             if let Some(code) = fatal_code {
                 self.member.on_commit_error(code);
+                if code == codes::FENCED_INSTANCE_ID {
+                    self.fenced = true;
+                    let _ = self.member.take_lost();
+                }
                 return crate::check("OffsetCommit", code);
             }
             let Some(code) = retry_code else {

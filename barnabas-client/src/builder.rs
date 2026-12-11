@@ -130,6 +130,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor>
             min_bytes: None,
             prefetch: None,
             incremental: None,
+            group_instance_id: None,
             assignments: Vec::new(),
             every_partition: Vec::new(),
             _marker: PhantomData,
@@ -154,6 +155,7 @@ pub struct ConsumerReady<
     min_bytes: Option<i32>,
     prefetch: Option<bool>,
     incremental: Option<bool>,
+    group_instance_id: Option<String>,
     assignments: Vec<(String, i32, StartOffset)>,
     every_partition: Vec<(String, StartOffset)>,
     _marker: PhantomData<(Box<L>, Box<A>)>,
@@ -276,6 +278,15 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor> Consumer
         self
     }
 
+    /// Static group membership identity (`group.instance.id`, KIP-345).
+    ///
+    /// Applied when [`Consumer::subscribe`] is called.
+    #[must_use]
+    pub fn group_instance_id(mut self, id: impl Into<String>) -> Self {
+        self.group_instance_id = Some(id.into());
+        self
+    }
+
     /// Connect, authenticate, and resolve every assignment's starting offset.
     ///
     /// # Errors
@@ -310,6 +321,9 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor> Consumer
         }
         if let Some(incremental) = self.incremental {
             consumer.set_incremental_fetch(incremental);
+        }
+        if let Some(instance_id) = self.group_instance_id {
+            consumer.set_group_instance_id(instance_id);
         }
         for (topic, start) in self.every_partition {
             let count = consumer.partition_count(&topic).await?;

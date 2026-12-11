@@ -52,7 +52,7 @@ pub use cluster::Cluster;
 pub use consumer::{Consumer, ConsumerRecords, RebalanceListener, RecordRef, EARLIEST, LATEST};
 pub use group::{ClassicProtocol, GroupMetadata, GroupProtocol, Membership};
 pub use producer::{Producer, ProducerRecord};
-pub use sasl::{Credentials, SaslMechanism};
+pub use sasl::{Credentials, OAuthToken, OAuthTokenProvider, SaslMechanism};
 
 use barnabas_core::{Disposition, ErrorCode};
 
