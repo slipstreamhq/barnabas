@@ -896,9 +896,43 @@ impl<T: Transport> Cluster<T> {
         unreachable!("the loop returns on its last attempt")
     }
 
+    /// Ordered, deduplicated broker addresses to try for requests any broker
+    /// can serve: idle pooled connections first, then known metadata brokers,
+    /// then bootstrap addresses. Busy pooled connections are skipped so we
+    /// never collide with an in-flight prefetch.
+    fn any_candidates(&self, coordinator_pool: bool) -> Vec<String> {
+        let pool = if coordinator_pool {
+            &self.coordinator_conns
+        } else {
+            &self.conns
+        };
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |addr: String| {
+            if pool.get(&addr).is_some_and(|b| b.in_flight() != 0) {
+                return;
+            }
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        };
+        for (addr, broker) in pool {
+            if broker.in_flight() == 0 {
+                push_unique(addr.clone());
+            }
+        }
+        for broker in self.metadata.brokers() {
+            push_unique(broker.addr());
+        }
+        for addr in &self.bootstrap {
+            push_unique(addr.clone());
+        }
+        out
+    }
+
     /// Send a version-negotiated request to any broker on the dedicated
-    /// coordinator connection pool, never colliding with prefetched `Fetch`
-    /// traffic on `self.conns`.
+    /// coordinator connection pool, failing over across surviving brokers on
+    /// transport failures and never colliding with prefetched `Fetch` traffic
+    /// on `self.conns`.
     pub(crate) async fn call_any_coordinator_negotiated<Req, Resp, F>(
         &mut self,
         api_key: ApiKey,
@@ -910,13 +944,29 @@ impl<T: Transport> Cluster<T> {
         Resp: Decodable,
         F: Fn(i16) -> Req,
     {
-        let addr = self.any_coordinator_addr().await?;
         let timeout = self.request_timeout;
+        let candidates = self.any_candidates(true);
+        let mut last_err = None;
+        for addr in candidates {
+            match self
+                .call_coordinator_negotiated(&addr, api_key, preferred, &build_req, timeout)
+                .await
+            {
+                Ok(pair) => return Ok(pair),
+                Err(e) if e.is_broker_unreachable() => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        let addr = self.any_coordinator_addr().await?;
         self.call_coordinator_negotiated(&addr, api_key, preferred, build_req, timeout)
             .await
     }
 
-    /// As [`Self::call_at`], for requests any broker can serve.
+    /// As [`Self::call_at`], for requests any broker can serve, failing over
+    /// across surviving brokers when the chosen broker is unreachable.
     pub(crate) async fn call_any<Req, Resp>(
         &mut self,
         api_key: ApiKey,
@@ -927,12 +977,25 @@ impl<T: Transport> Cluster<T> {
         Req: Encodable,
         Resp: Decodable,
     {
+        let candidates = self.any_candidates(false);
+        let mut last_err = None;
+        for addr in candidates {
+            match self.call_at(&addr, api_key, version, req).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) if e.is_broker_unreachable() => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
         let addr = self.any_broker_addr().await?;
         self.call_at(&addr, api_key, version, req).await
     }
 
     /// As [`Self::call_any`], building the request for the broker's exact
-    /// negotiated version.
+    /// negotiated version, failing over across surviving brokers on transport
+    /// failures.
     pub(crate) async fn call_any_negotiated<Req, Resp, F>(
         &mut self,
         api_key: ApiKey,
@@ -944,6 +1007,21 @@ impl<T: Transport> Cluster<T> {
         Resp: Decodable,
         F: Fn(i16) -> Req,
     {
+        let candidates = self.any_candidates(false);
+        let mut last_err = None;
+        for addr in candidates {
+            match self
+                .call_at_negotiated(&addr, api_key, preferred, &build_req)
+                .await
+            {
+                Ok(pair) => return Ok(pair),
+                Err(e) if e.is_broker_unreachable() => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
         let addr = self.any_broker_addr().await?;
         self.call_at_negotiated(&addr, api_key, preferred, build_req)
             .await
@@ -961,7 +1039,7 @@ impl<T: Transport> Cluster<T> {
             return Ok(addr);
         }
         let mut last_err = None;
-        for addr in self.bootstrap.clone() {
+        for addr in self.any_candidates(false) {
             if self.conns.contains_key(&addr) {
                 continue;
             }
@@ -997,7 +1075,10 @@ impl<T: Transport> Cluster<T> {
             return Ok(addr);
         }
         let mut last_err = None;
-        for addr in self.bootstrap.clone() {
+        for addr in self.any_candidates(true) {
+            if self.coordinator_conns.contains_key(&addr) {
+                continue;
+            }
             match Broker::<T>::connect(
                 &self.transport,
                 &addr,
@@ -1013,6 +1094,9 @@ impl<T: Transport> Cluster<T> {
                 }
                 Err(e) => last_err = Some(e),
             }
+        }
+        if let Some(addr) = self.coordinator_conns.keys().next().cloned() {
+            return Ok(addr);
         }
         Err(last_err.unwrap_or(Error::Missing("bootstrap address")))
     }

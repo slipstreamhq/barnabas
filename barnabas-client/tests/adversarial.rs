@@ -2701,3 +2701,229 @@ fn offset_fetch_and_commit_retry_coordinator_warmup_and_rediscover() {
     );
     assert!(j.sleeps >= 3, "expected backoff sleeps, got {}", j.sleeps);
 }
+
+fn multi_bootstrap() -> Vec<String> {
+    vec!["broker-1:9092".to_owned(), "broker-2:9092".to_owned()]
+}
+
+/// Regression test: when a partition leader broker dies (`BrokenPipe` /
+/// `ConnectionRefused`), `Producer::send` must invalidate the dead leader,
+/// fail over metadata refresh to a surviving broker, and deliver with zero
+/// loss or duplication.
+#[test]
+fn dead_partition_leader_refreshes_metadata_and_recovers_producer() {
+    sim::start(Vec::new());
+    sim::set_partition_leaders(vec![1, 2, 1, 2]);
+
+    drive(async {
+        let mut producer = barnabas_client::Producer::idempotent(Sim, &multi_bootstrap(), "sim-fo")
+            .await
+            .expect("producer");
+        producer.send("t", 0, &records(2)).await.expect("pre-kill");
+
+        // Broker 1 dies and partition 0 moves to surviving broker 2.
+        sim::kill_addr("broker-1:9092");
+        sim::set_partition_leaders(vec![2, 2, 2, 2]);
+
+        producer
+            .send("t", 0, &records(3))
+            .await
+            .expect("producer must invalidate dead leader and fail over to broker-2");
+    });
+
+    let j = journal();
+    assert_eq!(j.produced, vec![(0, 0, 2), (0, 2, 3)]);
+    assert!(
+        j.count(ApiKey::Metadata) >= 2,
+        "must refresh metadata after dead-leader transport failure"
+    );
+}
+
+/// Regression test: when the transaction coordinator dies, the SAME
+/// transactional `Producer` instance must clear its cached coordinator,
+/// re-discover the new coordinator on a surviving broker, and commit cleanly.
+#[test]
+fn dead_txn_coordinator_rediscovers_and_commits_on_same_producer() {
+    sim::start(Vec::new());
+    sim::set_partition_leaders(vec![2, 2, 2, 2]);
+    sim::set_coordinator_node(1);
+
+    drive(async {
+        let mut producer =
+            barnabas_client::Producer::transactional(Sim, &multi_bootstrap(), "sim-txfo", "tid-1")
+                .await
+                .expect("producer");
+
+        producer.begin_transaction().expect("begin 1");
+        producer.send("t", 0, &records(1)).await.expect("send 1");
+        producer.commit_transaction().await.expect("commit 1");
+
+        // Txn Coordinator (broker-1) dies; broker-2 takes over as coordinator.
+        sim::kill_addr("broker-1:9092");
+        sim::set_coordinator_node(2);
+
+        producer.begin_transaction().expect("begin 2");
+        producer
+            .send("t", 0, &records(1))
+            .await
+            .expect("AddPartitionsToTxn must rediscover coordinator on broker-2");
+        producer
+            .commit_transaction()
+            .await
+            .expect("EndTxn must succeed on new coordinator broker-2");
+    });
+
+    let j = journal();
+    assert_eq!(j.produced, vec![(0, 0, 1), (0, 1, 1)]);
+    assert!(
+        j.count(ApiKey::FindCoordinator) >= 2,
+        "must re-run FindCoordinator after dead txn coordinator"
+    );
+}
+
+/// Regression test: when the group coordinator dies, `Consumer::poll` /
+/// `heartbeat` / `commit` must clear the cached dead coordinator, fail over
+/// `FindCoordinator` to a surviving broker, rejoin, and commit offsets.
+#[test]
+fn dead_group_coordinator_rediscovers_on_heartbeat_and_commits() {
+    sim::start(Vec::new());
+    sim::set_partition_leaders(vec![2, 2, 2, 2]);
+    sim::set_coordinator_node(1);
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &multi_bootstrap(),
+            "sim-grpfo",
+            barnabas_core::IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+
+        sim::push_join(0, 1, "m-1", "other");
+        sim::push_sync(0, vec![0]);
+        consumer
+            .subscribe(
+                "g-fo",
+                vec!["t".to_owned()],
+                Box::new(barnabas_core::CooperativeStickyAssignor),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe");
+        assert!(consumer.heartbeat().await.expect("initial join"));
+        assert_eq!(consumer.position_of("t", 0), Some(0));
+
+        // Group Coordinator (broker-1) dies; broker-2 becomes coordinator.
+        sim::kill_addr("broker-1:9092");
+        sim::set_coordinator_node(2);
+        sim::push_join(0, 2, "m-1", "other");
+        sim::push_sync(0, vec![0]);
+
+        consumer
+            .heartbeat()
+            .await
+            .expect("heartbeat must clear dead coordinator and rejoin on broker-2");
+        assert!(consumer.group_metadata().is_some());
+
+        consumer.seek_to("t", 0, 5);
+        consumer
+            .commit()
+            .await
+            .expect("commit must succeed on new coordinator broker-2");
+    });
+
+    let j = journal();
+    assert!(
+        j.count(ApiKey::FindCoordinator) >= 2,
+        "must re-discover group coordinator on broker-2"
+    );
+    assert_eq!(j.count(ApiKey::OffsetCommit), 1);
+}
+
+/// Regression test: when a partition leader dies, `Consumer::poll` must
+/// invalidate stale leader metadata on the transport failure so the next poll
+/// refreshes from a surviving broker and fetches from the new leader.
+#[test]
+fn dead_fetch_leader_invalidates_metadata_and_recovers_consumer() {
+    sim::start(Vec::new());
+    sim::set_partition_leaders(vec![1, 2, 1, 2]);
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::new(
+            Sim,
+            &multi_bootstrap(),
+            "sim-fetchfo",
+            barnabas_core::IsolationLevel::ReadUncommitted,
+        )
+        .await
+        .expect("consumer");
+        consumer.set_prefetch(false);
+        consumer.assign("t", 0, 0).await.expect("assign");
+        assert_eq!(
+            consumer.metadata_leader("t", 0).as_deref(),
+            Some("broker-1:9092")
+        );
+
+        // Partition 0 leader (broker-1) dies; broker-2 takes leadership.
+        sim::kill_addr("broker-1:9092");
+        sim::set_partition_leaders(vec![2, 2, 2, 2]);
+
+        let err = consumer
+            .poll()
+            .await
+            .expect_err("poll against dead leader surfaces transport error");
+        assert!(matches!(
+            err,
+            barnabas_client::Error::Io(_) | barnabas_client::Error::Connect { .. }
+        ));
+        assert!(
+            consumer.metadata_leader("t", 0).is_none(),
+            "dead leader must be invalidated on transport failure"
+        );
+
+        sim::push_fetch(vec![(0, 0, Some(sim::encode_fetch_batch(0, 2)))]);
+        let fetched = consumer
+            .poll()
+            .await
+            .expect("next poll must refresh metadata from broker-2 and fetch");
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].len(), 2);
+        assert_eq!(
+            consumer.metadata_leader("t", 0).as_deref(),
+            Some("broker-2:9092")
+        );
+    });
+}
+
+/// Regression test: when the cluster controller dies (`ConnectionRefused`),
+/// `Admin` must invalidate the cached controller, refresh cluster metadata
+/// from a surviving broker, and complete the controller RPC.
+#[test]
+fn dead_controller_rediscovers_and_succeeds_in_admin() {
+    sim::start(Vec::new());
+    sim::set_controller_node(1);
+    sim::set_partition_leaders(vec![1, 2, 1, 2]);
+
+    drive(async {
+        let mut admin = barnabas_client::Admin::connect(Sim, &multi_bootstrap(), "sim-admfo")
+            .await
+            .expect("admin");
+        // Cache controller = broker-1.
+        admin.describe_cluster().await.expect("describe");
+
+        // Controller broker-1 dies; broker-2 becomes controller.
+        sim::kill_addr("broker-1:9092");
+        sim::set_controller_node(2);
+
+        admin
+            .delete_topics(&["t".to_owned()])
+            .await
+            .expect("admin must invalidate dead controller and fail over to broker-2");
+    });
+
+    let j = journal();
+    assert_eq!(j.count(ApiKey::DeleteTopics), 1);
+    assert!(j.count(ApiKey::Metadata) >= 2);
+}

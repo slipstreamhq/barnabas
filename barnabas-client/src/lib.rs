@@ -207,6 +207,25 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    /// Whether this error indicates the target broker connection failed or
+    /// timed out so cached leader/coordinator routing must be invalidated.
+    pub(crate) fn is_broker_unreachable(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(_) | Self::Connect { .. } | Self::Timeout { .. }
+        )
+    }
+
+    /// Whether this transport error failed fast (socket reset/EOF or refused
+    /// connect) and may be retried automatically inside an RPC retry loop.
+    /// `Timeout` is excluded so a hung broker never multiplies a request
+    /// deadline across `MAX_RETRIES`.
+    pub(crate) fn is_fast_transport_failure(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Connect { .. })
+    }
+}
+
 pub(crate) fn check(op: &'static str, code: i16) -> Result<()> {
     let code = ErrorCode(code);
     if code.is_ok() {

@@ -291,7 +291,9 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
                     self.coordinator = Some(addr.clone());
                     return Ok(addr);
                 }
-                codes::COORDINATOR_NOT_AVAILABLE | codes::COORDINATOR_LOAD_IN_PROGRESS => {
+                codes::COORDINATOR_NOT_AVAILABLE
+                | codes::COORDINATOR_LOAD_IN_PROGRESS
+                | codes::NOT_COORDINATOR => {
                     let _ = attempt;
                     T::sleep(COORDINATOR_BACKOFF).await;
                 }
@@ -325,9 +327,28 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         let deadline =
             Duration::from_millis(u64::try_from(self.rebalance_timeout_ms).unwrap_or(300_000))
                 + JOIN_SLACK;
-        let resp: JoinGroupResponse = cluster
+        let resp: JoinGroupResponse = match cluster
             .call_coordinator(&addr, ApiKey::JoinGroup, 7, &req, deadline)
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) if e.is_fast_transport_failure() => {
+                self.coordinator = None;
+                T::sleep(COORDINATOR_BACKOFF).await;
+                return Ok(self.member.on_join(
+                    codes::COORDINATOR_NOT_AVAILABLE,
+                    barnabas_core::member::NO_GENERATION,
+                    "",
+                    "",
+                    Vec::new(),
+                ));
+            }
+            Err(e) if e.is_broker_unreachable() => {
+                self.coordinator = None;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
 
         // Only the leader on a successful join is given the members, and only
         // it needs to decode them.
@@ -390,9 +411,24 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         req.protocol_name = Some(StrBytes::from_string(self.assignor.name().to_owned()));
         req.assignments = assignments;
 
-        let resp: SyncGroupResponse = cluster
+        let resp: SyncGroupResponse = match cluster
             .call_coordinator(&addr, ApiKey::SyncGroup, 4, &req, COORDINATOR_TIMEOUT)
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) if e.is_fast_transport_failure() => {
+                self.coordinator = None;
+                T::sleep(COORDINATOR_BACKOFF).await;
+                return Ok(self
+                    .member
+                    .on_sync(codes::COORDINATOR_NOT_AVAILABLE, Vec::new()));
+            }
+            Err(e) if e.is_broker_unreachable() => {
+                self.coordinator = None;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         let assigned = if resp.error_code == codes::NONE && !resp.assignment.is_empty() {
             decode_assignment(&resp.assignment)?
         } else {
@@ -436,9 +472,22 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         req.generation_id = self.member.generation();
         req.member_id = StrBytes::from_string(self.member.member_id().to_owned());
 
-        let resp: HeartbeatResponse = cluster
+        let resp: HeartbeatResponse = match cluster
             .call_coordinator(&addr, ApiKey::Heartbeat, 4, &req, COORDINATOR_TIMEOUT)
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) if e.is_fast_transport_failure() => {
+                self.coordinator = None;
+                T::sleep(COORDINATOR_BACKOFF).await;
+                return Ok(self.member.on_heartbeat(codes::COORDINATOR_NOT_AVAILABLE));
+            }
+            Err(e) if e.is_broker_unreachable() => {
+                self.coordinator = None;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if std::env::var("BARNABAS_TRACE").is_ok() {
             eprintln!(
                 "[{}] HB<- err={} gen={}",
@@ -712,9 +761,21 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
 
         for attempt in 0..METADATA_RETRIES {
             let addr = self.coordinator_addr(cluster).await?;
-            let resp: OffsetCommitResponse = cluster
+            let resp: OffsetCommitResponse = match cluster
                 .call_coordinator(&addr, ApiKey::OffsetCommit, 8, &req, COORDINATOR_TIMEOUT)
-                .await?;
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) if e.is_broker_unreachable() => {
+                    self.coordinator = None;
+                    if e.is_fast_transport_failure() && attempt + 1 < METADATA_RETRIES {
+                        Self::retry_backoff::<T>(attempt).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             let returned_partitions: usize = resp.topics.iter().map(|t| t.partitions.len()).sum();
             if returned_partitions == 0 {
                 return Err(Error::Missing("OffsetCommit partition result"));
@@ -808,9 +869,21 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
 
         for attempt in 0..METADATA_RETRIES {
             let addr = self.coordinator_addr(cluster).await?;
-            let resp: OffsetFetchResponse = cluster
+            let resp: OffsetFetchResponse = match cluster
                 .call_coordinator(&addr, ApiKey::OffsetFetch, 7, &req, COORDINATOR_TIMEOUT)
-                .await?;
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) if e.is_broker_unreachable() => {
+                    self.coordinator = None;
+                    if e.is_fast_transport_failure() && attempt + 1 < METADATA_RETRIES {
+                        Self::retry_backoff::<T>(attempt).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
 
             if resp.error_code != codes::NONE {
                 let ec = barnabas_core::ErrorCode(resp.error_code);

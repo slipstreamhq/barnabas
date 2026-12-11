@@ -105,6 +105,12 @@ struct World {
     hangs_after: Vec<(ApiKey, usize, usize)>,
     /// Optional per-partition leader node ids (default all broker 1).
     partition_leaders: Vec<i32>,
+    /// Broker addresses currently stopped (refuse connects, break existing sockets).
+    dead_addrs: std::collections::HashSet<String>,
+    /// Optional coordinator node id returned by `FindCoordinator` (default 1).
+    coordinator_node: Option<i32>,
+    /// Optional controller node id returned by `Metadata` (default 1).
+    controller_node: Option<i32>,
     /// Number of `Produce` requests where the broker persists the batch to the
     /// log AND THEN drops the socket before sending the response (ambiguous drop).
     drop_after_persist: usize,
@@ -249,6 +255,24 @@ pub fn set_partition_leaders(leaders: Vec<i32>) {
     WORLD.with(|w| w.borrow_mut().partition_leaders = leaders);
 }
 
+/// Mark a broker address as stopped so existing sockets fail I/O and new
+/// connects fail with `ConnectionRefused`.
+pub fn kill_addr(addr: &str) {
+    WORLD.with(|w| {
+        w.borrow_mut().dead_addrs.insert(addr.to_owned());
+    });
+}
+
+/// Configure which broker node id `FindCoordinator` returns (1 -> broker-1:9092, 2 -> broker-2:9092).
+pub fn set_coordinator_node(node_id: i32) {
+    WORLD.with(|w| w.borrow_mut().coordinator_node = Some(node_id));
+}
+
+/// Configure which broker node id `Metadata` advertises as the cluster controller.
+pub fn set_controller_node(node_id: i32) {
+    WORLD.with(|w| w.borrow_mut().controller_node = Some(node_id));
+}
+
 /// Take the journal for assertions.
 pub fn journal() -> Journal {
     WORLD.with(|w| std::mem::take(&mut w.borrow_mut().journal))
@@ -270,6 +294,7 @@ fn take_fault(world: &mut World, api: ApiKey) -> Option<i16> {
 
 /// An in-memory socket: what the client writes is answered immediately.
 pub struct SimStream {
+    addr: String,
     inbox: VecDeque<u8>,
     /// Set when the scripted broker closed this connection. Reads then report
     /// end-of-stream, exactly as a real closed socket does.
@@ -286,8 +311,16 @@ pub struct Sim;
 impl Transport for Sim {
     type Stream = SimStream;
 
-    async fn connect(&self, _addr: &str) -> io::Result<Self::Stream> {
+    async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
+        let dead = WORLD.with(|w| w.borrow().dead_addrs.contains(addr));
+        if dead {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("simulated broker {addr} is down"),
+            ));
+        }
         Ok(SimStream {
+            addr: addr.to_owned(),
             inbox: VecDeque::new(),
             closed: false,
             hung: false,
@@ -299,6 +332,10 @@ impl Transport for Sim {
             // Never resolves. Only `with_timeout` gets the caller out, which is
             // exactly what this case exists to exercise.
             std::future::pending::<()>().await;
+        }
+        if WORLD.with(|w| w.borrow().dead_addrs.contains(&stream.addr)) {
+            stream.closed = true;
+            return Ok(0);
         }
         if stream.closed {
             // Zero bytes is how a peer says "gone"; the client must treat it as
@@ -319,7 +356,8 @@ impl Transport for Sim {
     }
 
     async fn write_all(stream: &mut Self::Stream, buf: &[u8]) -> io::Result<()> {
-        if stream.closed {
+        if stream.closed || WORLD.with(|w| w.borrow().dead_addrs.contains(&stream.addr)) {
+            stream.closed = true;
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "simulated broker closed the connection",
@@ -587,18 +625,20 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
             )
         }
         ApiKey::FindCoordinator => encode(api_key, version, &header, &{
+            let node = world.coordinator_node.unwrap_or(1);
+            let host = StrBytes::from_string(format!("broker-{node}"));
             let mut r = FindCoordinatorResponse::default();
             if version >= 4 {
                 let mut c = find_coordinator_response::Coordinator::default();
                 c.error_code = fault.unwrap_or(0);
-                c.node_id = BrokerId(1);
-                c.host = StrBytes::from_static_str("broker-1");
+                c.node_id = BrokerId(node);
+                c.host = host;
                 c.port = 9092;
                 r.coordinators = vec![c];
             } else {
                 r.error_code = fault.unwrap_or(0);
-                r.node_id = BrokerId(1);
-                r.host = StrBytes::from_static_str("broker-1");
+                r.node_id = BrokerId(node);
+                r.host = host;
                 r.port = 9092;
             }
             r
@@ -999,7 +1039,10 @@ fn metadata_response(world: &World, req: &MetadataRequest, fault: Option<i16>) -
     broker1.port = 9092;
 
     let mut brokers = vec![broker1];
-    if world.partition_leaders.contains(&2) {
+    if world.partition_leaders.contains(&2)
+        || world.coordinator_node == Some(2)
+        || world.controller_node == Some(2)
+    {
         let mut broker2 = metadata_response::MetadataResponseBroker::default();
         broker2.node_id = BrokerId(2);
         broker2.host = StrBytes::from_static_str("broker-2");
@@ -1039,7 +1082,7 @@ fn metadata_response(world: &World, req: &MetadataRequest, fault: Option<i16>) -
     };
 
     let mut r = MetadataResponse::default();
-    r.controller_id = BrokerId(1);
+    r.controller_id = BrokerId(world.controller_node.unwrap_or(1));
     r.brokers = brokers;
     r.topics = vec![topic];
     r

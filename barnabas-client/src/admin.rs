@@ -167,11 +167,14 @@ impl<T: Transport> Admin<T> {
                 .await
             {
                 Ok(pair) => pair,
-                Err(Error::Io(_)) if attempt + 1 < MAX_RETRIES => {
+                Err(e) if e.is_broker_unreachable() => {
                     // The controller may have died or stepped down mid-call.
                     self.cluster.invalidate_controller();
-                    T::sleep(BACKOFF).await;
-                    continue;
+                    if e.is_fast_transport_failure() && attempt + 1 < MAX_RETRIES {
+                        T::sleep(BACKOFF).await;
+                        continue;
+                    }
+                    return Err(e);
                 }
                 Err(e) => return Err(e),
             };
@@ -528,6 +531,7 @@ impl<T: Transport> Admin<T> {
 
             let mut retry: Vec<(barnabas_core::group::TopicPartition, i64)> = Vec::new();
             let mut refresh: Vec<String> = Vec::new();
+            let mut last_transport_err: Option<Error> = None;
 
             for (addr, group) in by_leader {
                 let mut topics: BTreeMap<String, Vec<DeleteRecordsPartition>> = BTreeMap::new();
@@ -550,10 +554,25 @@ impl<T: Transport> Admin<T> {
                     })
                     .collect();
 
-                let resp: DeleteRecordsResponse = self
+                let resp: DeleteRecordsResponse = match self
                     .cluster
                     .call_at(&addr, ApiKey::DeleteRecords, 2, &req)
-                    .await?;
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) if e.is_broker_unreachable() => {
+                        for (tp, offset) in &group {
+                            self.cluster.invalidate(&tp.topic, tp.partition);
+                            retry.push((tp.clone(), *offset));
+                        }
+                        if !e.is_fast_transport_failure() {
+                            return Err(e);
+                        }
+                        last_transport_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
 
                 let mut seen = 0usize;
                 for topic in &resp.topics {
@@ -605,6 +624,9 @@ impl<T: Transport> Admin<T> {
                 return Ok(out);
             }
             if attempt + 1 == MAX_RETRIES {
+                if let Some(e) = last_transport_err {
+                    return Err(e);
+                }
                 return Err(Error::Broker {
                     op: "DeleteRecords",
                     code: ErrorCode::NOT_LEADER_OR_FOLLOWER.0,

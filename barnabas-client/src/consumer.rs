@@ -1262,10 +1262,22 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
                 }
                 Err(e) => return Err(e),
             };
-            let resp: ListOffsetsResponse = self
+            let resp: ListOffsetsResponse = match self
                 .cluster
                 .call_at(&addr, ApiKey::ListOffsets, 7, &req)
-                .await?;
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) if e.is_broker_unreachable() => {
+                    self.cluster.invalidate(topic, partition);
+                    if e.is_fast_transport_failure() && attempt < MAX_LEADER_RETRIES {
+                        T::sleep(LEADER_BACKOFF).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
 
             let found = resp
                 .topics
@@ -1335,6 +1347,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
 
             let mut retry: Vec<(barnabas_core::group::TopicPartition, i64)> = Vec::new();
             let mut refresh: Vec<String> = Vec::new();
+            let mut last_transport_err: Option<Error> = None;
             for (addr, group) in by_leader {
                 let mut topics: BTreeMap<String, Vec<ListOffsetsPartition>> = BTreeMap::new();
                 for (tp, timestamp) in &group {
@@ -1357,10 +1370,25 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
                     })
                     .collect();
 
-                let resp: ListOffsetsResponse = self
+                let resp: ListOffsetsResponse = match self
                     .cluster
                     .call_at(&addr, ApiKey::ListOffsets, 7, &req)
-                    .await?;
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) if e.is_broker_unreachable() => {
+                        for (tp, timestamp) in &group {
+                            self.cluster.invalidate(&tp.topic, tp.partition);
+                            retry.push((tp.clone(), *timestamp));
+                        }
+                        if !e.is_fast_transport_failure() {
+                            return Err(e);
+                        }
+                        last_transport_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
 
                 for topic in &resp.topics {
                     for partition in &topic.partitions {
@@ -1409,6 +1437,9 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
                 return Ok(found);
             }
             if attempt == MAX_LEADER_RETRIES {
+                if let Some(e) = last_transport_err {
+                    return Err(e);
+                }
                 return Err(Error::Broker {
                     op: "ListOffsets",
                     code: ErrorCode::NOT_LEADER_OR_FOLLOWER.0,
@@ -1566,6 +1597,11 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
                     });
                 }
                 Err(e) => {
+                    if e.is_broker_unreachable() {
+                        for (topic, partition) in &partitions {
+                            self.cluster.invalidate(topic, *partition);
+                        }
+                    }
                     self.sessions.entry(addr).or_default().reset();
                     return Err(e);
                 }
@@ -1805,6 +1841,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         // positions for records that were never returned to the caller.
         let mut next_positions: Vec<((String, i32), i64)> = Vec::new();
 
+        let mut first_transport_err: Option<Error> = None;
         let decode_result: Result<()> = (|| {
             for (
                 OutstandingBroker {
@@ -1815,7 +1852,21 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
                 response,
             ) in groups.into_iter().zip(responses)
             {
-                let resp = response?;
+                let resp = match response {
+                    Ok(resp) => resp,
+                    Err(e) if e.is_broker_unreachable() => {
+                        for (topic, partition) in &partitions {
+                            self.cluster.invalidate(topic, *partition);
+                        }
+                        self.sessions.entry(addr.clone()).or_default().reset();
+                        first_transport_err.get_or_insert(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if first_transport_err.is_some() {
+                    continue;
+                }
                 if matches!(
                     resp.error_code,
                     FETCH_SESSION_ID_NOT_FOUND | INVALID_FETCH_SESSION_EPOCH
@@ -1926,6 +1977,9 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
                         }
                     }
                 }
+            }
+            if let Some(e) = first_transport_err {
+                return Err(e);
             }
             Ok(())
         })();

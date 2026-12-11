@@ -427,10 +427,21 @@ impl<T: Transport> Producer<T> {
         let mut last_code = ErrorCode::COORDINATOR_NOT_AVAILABLE;
         for attempt in 0..MAX_RETRIES {
             let addr = self.coordinator_addr().await?;
-            let resp: Resp = if addr.is_empty() {
-                self.cluster.call_any(api_key, version, req).await?
+            let resp: Resp = match if addr.is_empty() {
+                self.cluster.call_any(api_key, version, req).await
             } else {
-                self.cluster.call_at(&addr, api_key, version, req).await?
+                self.cluster.call_at(&addr, api_key, version, req).await
+            } {
+                Ok(resp) => resp,
+                Err(e) if e.is_broker_unreachable() => {
+                    self.coordinator = None;
+                    if e.is_fast_transport_failure() && attempt + 1 < MAX_RETRIES {
+                        Self::backoff(attempt).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
             };
 
             let code = ErrorCode(error_of(&resp));
@@ -519,14 +530,25 @@ impl<T: Transport> Producer<T> {
                 }
                 req
             };
-            let (_, resp): (i16, InitProducerIdResponse) = if addr.is_empty() {
+            let (_, resp): (i16, InitProducerIdResponse) = match if addr.is_empty() {
                 self.cluster
                     .call_any_negotiated(ApiKey::InitProducerId, 4, build)
-                    .await?
+                    .await
             } else {
                 self.cluster
                     .call_at_negotiated(&addr, ApiKey::InitProducerId, 4, build)
-                    .await?
+                    .await
+            } {
+                Ok(pair) => pair,
+                Err(e) if e.is_broker_unreachable() => {
+                    self.coordinator = None;
+                    if e.is_fast_transport_failure() && attempt + 1 < MAX_RETRIES {
+                        Self::backoff(attempt).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
             };
 
             let code = ErrorCode(resp.error_code);
@@ -832,10 +854,22 @@ impl<T: Transport> Producer<T> {
                 }
             };
 
-            let resp: TxnOffsetCommitResponse = self
+            let resp: TxnOffsetCommitResponse = match self
                 .cluster
                 .call_at(&at, ApiKey::TxnOffsetCommit, 3, req)
-                .await?;
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) if e.is_broker_unreachable() => {
+                    addr = None;
+                    if e.is_fast_transport_failure() && attempt + 1 < MAX_RETRIES {
+                        Self::backoff(attempt).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
 
             let returned_partitions: usize = resp.topics.iter().map(|t| t.partitions.len()).sum();
             if returned_partitions == 0 {
@@ -1426,16 +1460,27 @@ impl<T: Transport> Producer<T> {
             self.in_window = true;
             let rounds = match self.send_window(&by_broker, depth).await {
                 Ok(rounds) => rounds,
-                Err(Error::Io(_)) if attempt + 1 < MAX_RETRIES => {
+                Err((failed_addr, e)) => {
                     self.in_window = false;
                     self.offsets.clear();
-                    Self::backoff(attempt).await;
-                    attempt += 1;
-                    continue;
-                }
-                Err(e) => {
-                    self.in_window = false;
-                    self.offsets.clear();
+                    if e.is_broker_unreachable() {
+                        // A broker that refused, dropped, or timed out the
+                        // connection may be dead or stepping down; invalidate
+                        // every partition routed to it so the next attempt
+                        // refreshes metadata from a surviving broker instead
+                        // of retrying a dead leader address indefinitely.
+                        if let Some(keys) = by_broker.get(&failed_addr) {
+                            for (topic, partition) in keys {
+                                self.cluster.invalidate(topic, *partition);
+                                self.state.clear_established(topic, *partition);
+                            }
+                        }
+                        if e.is_fast_transport_failure() && attempt + 1 < MAX_RETRIES {
+                            Self::backoff(attempt).await;
+                            attempt += 1;
+                            continue;
+                        }
+                    }
                     return Err(e);
                 }
             };
@@ -1451,6 +1496,9 @@ impl<T: Transport> Producer<T> {
                 for (key, outcome) in results {
                     match outcome {
                         PartitionOutcome::TransportFailed => {
+                            let (topic, partition) = key;
+                            self.cluster.invalidate(topic, *partition);
+                            refreshed_partitions.push(key.clone());
                             failed_at.entry(key.clone()).or_insert((round, false));
                         }
                         PartitionOutcome::Broker(code) => {
@@ -1579,14 +1627,12 @@ impl<T: Transport> Producer<T> {
             self.offsets.clear();
 
             if let Some(e) = transport_error {
-                match e {
-                    Error::Io(_) if attempt + 1 < MAX_RETRIES => {
-                        Self::backoff(attempt).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    e => return Err(e),
+                if e.is_fast_transport_failure() && attempt + 1 < MAX_RETRIES {
+                    Self::backoff(attempt).await;
+                    attempt += 1;
+                    continue;
                 }
+                return Err(e);
             }
 
             self.prune_pending();
@@ -1650,7 +1696,7 @@ impl<T: Transport> Producer<T> {
         &mut self,
         by_broker: &BTreeMap<String, Vec<(String, i32)>>,
         depth: usize,
-    ) -> Result<Window> {
+    ) -> std::result::Result<Window, (String, Error)> {
         let mut rounds: Window = Vec::with_capacity(depth);
 
         for round in 0..depth {
@@ -1694,7 +1740,7 @@ impl<T: Transport> Producer<T> {
                             let _ = self.collect_window(&rounds).await;
                         }
                         self.offsets.clear();
-                        return Err(e);
+                        return Err((addr.clone(), e));
                     }
                 }
             }
