@@ -793,6 +793,7 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
 
         let mut req = OffsetFetchRequest::default();
         req.group_id = GroupId(StrBytes::from_string(self.member.group_id().to_owned()));
+        req.require_stable = true;
         req.topics = Some(
             by_topic
                 .into_iter()
@@ -808,7 +809,7 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
         for attempt in 0..METADATA_RETRIES {
             let addr = self.coordinator_addr(cluster).await?;
             let resp: OffsetFetchResponse = cluster
-                .call_coordinator(&addr, ApiKey::OffsetFetch, 6, &req, COORDINATOR_TIMEOUT)
+                .call_coordinator(&addr, ApiKey::OffsetFetch, 7, &req, COORDINATOR_TIMEOUT)
                 .await?;
 
             if resp.error_code != codes::NONE {

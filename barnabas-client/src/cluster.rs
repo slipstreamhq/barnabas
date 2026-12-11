@@ -57,6 +57,21 @@ const INITIAL_READ: usize = 4 * 1024;
 /// of syscalls.
 const MAX_READ: usize = 256 * 1024;
 
+/// KIP-511 software identity reported in `ApiVersionsRequest` v3+.
+///
+/// Apache Kafka validates both fields against `^[a-zA-Z0-9](?:[a-zA-Z0-9\.-]*[a-zA-Z0-9])?$`
+/// and rejects non-conforming strings (such as user `client_id` values containing
+/// underscores) with fatal `INVALID_REQUEST` (error code 42).
+const CLIENT_SOFTWARE_NAME: &str = "barnabas";
+const CLIENT_SOFTWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn build_api_versions_request() -> ApiVersionsRequest {
+    let mut req = ApiVersionsRequest::default();
+    req.client_software_name = StrBytes::from_static_str(CLIENT_SOFTWARE_NAME);
+    req.client_software_version = StrBytes::from_static_str(CLIENT_SOFTWARE_VERSION);
+    req
+}
+
 /// One broker connection.
 pub(crate) struct Broker<T: Transport> {
     stream: T::Stream,
@@ -107,9 +122,7 @@ impl<T: Transport> Broker<T> {
 
         // `ApiVersions` first, as every client does: an unsupported version
         // then fails at connect rather than in the middle of a fetch loop.
-        let mut req = ApiVersionsRequest::default();
-        req.client_software_name = StrBytes::from_string(client_id.to_owned());
-        req.client_software_version = StrBytes::from_static_str("0.0.1");
+        let req = build_api_versions_request();
         let resp: ApiVersionsResponse =
             with_timeout::<T, _>(timeout, me.call(ApiKey::ApiVersions, 3, &req))
                 .await
@@ -1333,6 +1346,31 @@ mod tests {
 
     /// Regression test (#14): SCRAM client nonces use 192 bits (24 bytes -> 32
     /// base64 chars) from the OS CSPRNG and never repeat across calls.
+    #[test]
+    fn api_versions_software_fields_conform_to_kip511() {
+        fn is_valid_kip511(s: &str) -> bool {
+            let bytes = s.as_bytes();
+            !bytes.is_empty()
+                && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        }
+
+        let req = build_api_versions_request();
+        assert!(
+            is_valid_kip511(req.client_software_name.as_str()),
+            "client_software_name {:?} violates KIP-511",
+            req.client_software_name
+        );
+        assert!(
+            is_valid_kip511(req.client_software_version.as_str()),
+            "client_software_version {:?} violates KIP-511",
+            req.client_software_version
+        );
+    }
+
     #[test]
     fn scram_nonce_is_192_bits_and_unique() {
         let mut seen = HashSet::new();

@@ -136,6 +136,11 @@ impl ErrorCode {
     pub const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: Self = Self(53);
     pub const FENCED_LEADER_EPOCH: Self = Self(74);
     pub const UNKNOWN_LEADER_EPOCH: Self = Self(75);
+    /// A transactional offset commit (`TxnOffsetCommit`) is still awaiting
+    /// marker completion on `__consumer_offsets` (KIP-447 `OffsetFetch` with
+    /// `require_stable = true`). Retrying waits until the committed offset is
+    /// stable rather than returning a stale pre-transaction offset.
+    pub const UNSTABLE_OFFSET_COMMIT: Self = Self(88);
     pub const PRODUCER_FENCED: Self = Self(90);
 
     #[must_use]
@@ -198,7 +203,8 @@ impl ErrorCode {
             Self::REQUEST_TIMED_OUT
             | Self::CONCURRENT_TRANSACTIONS
             | Self::NOT_ENOUGH_REPLICAS
-            | Self::NOT_ENOUGH_REPLICAS_AFTER_APPEND => Disposition::Retry,
+            | Self::NOT_ENOUGH_REPLICAS_AFTER_APPEND
+            | Self::UNSTABLE_OFFSET_COMMIT => Disposition::Retry,
             _ => Disposition::Fatal,
         }
     }
@@ -225,6 +231,11 @@ mod tests {
             Disposition::FindCoordinator,
             "NOT_COORDINATOR must re-discover: the coordinator moves, and \
              retrying in place spins against a broker that will never answer"
+        );
+        assert_eq!(
+            ErrorCode::UNSTABLE_OFFSET_COMMIT.disposition(),
+            Disposition::Retry,
+            "UNSTABLE_OFFSET_COMMIT (88) must retry until transactional markers settle"
         );
     }
 
