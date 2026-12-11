@@ -114,6 +114,10 @@ pub enum Disposition {
 impl ErrorCode {
     pub const NONE: Self = Self(0);
     pub const OFFSET_OUT_OF_RANGE: Self = Self(1);
+    /// Transient wire CRC / record corruption rejected before append. Retriable
+    /// on `Produce` per Kafka `Errors.CORRUPT_MESSAGE` (`RetriableException`);
+    /// still surfaced as an error on `Fetch`.
+    pub const CORRUPT_MESSAGE: Self = Self(2);
     /// The topic or partition is not (yet) known to this broker. Transient
     /// while a topic is being auto-created, and part of Kafka's
     /// invalid-metadata family — so it refreshes rather than failing.
@@ -171,7 +175,8 @@ impl ErrorCode {
     pub fn is_definite_non_append(self) -> bool {
         matches!(
             self,
-            Self::UNKNOWN_TOPIC_OR_PARTITION
+            Self::CORRUPT_MESSAGE
+                | Self::UNKNOWN_TOPIC_OR_PARTITION
                 | Self::LEADER_NOT_AVAILABLE
                 | Self::NOT_LEADER_OR_FOLLOWER
                 | Self::FENCED_LEADER_EPOCH
@@ -200,7 +205,8 @@ impl ErrorCode {
                 Disposition::Retry
             }
             Self::NOT_COORDINATOR => Disposition::FindCoordinator,
-            Self::REQUEST_TIMED_OUT
+            Self::CORRUPT_MESSAGE
+            | Self::REQUEST_TIMED_OUT
             | Self::CONCURRENT_TRANSACTIONS
             | Self::NOT_ENOUGH_REPLICAS
             | Self::NOT_ENOUGH_REPLICAS_AFTER_APPEND
@@ -294,6 +300,8 @@ mod tests {
     /// be classified as Fatal (which would fence healthy producers).
     #[test]
     fn replica_and_leader_epoch_codes_have_correct_disposition() {
+        assert_eq!(ErrorCode::CORRUPT_MESSAGE.disposition(), Disposition::Retry);
+        assert!(ErrorCode::CORRUPT_MESSAGE.is_definite_non_append());
         assert_eq!(ErrorCode(19).disposition(), Disposition::Retry);
         assert_eq!(ErrorCode(20).disposition(), Disposition::Retry);
         assert_eq!(ErrorCode(74).disposition(), Disposition::RefreshMetadata);
