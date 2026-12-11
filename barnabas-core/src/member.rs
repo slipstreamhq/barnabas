@@ -98,6 +98,11 @@ pub struct GroupMember {
     state: MemberState,
     topics: Vec<String>,
     assignment: Vec<TopicPartition>,
+    /// Partitions most recently held prior to an eager revocation so eager
+    /// sticky assignors (KIP-341) still receive valid `owned_partitions` in
+    /// `JoinGroup` even though `self.assignment` was revoked before rejoining.
+    /// Cleared on fencing, leave, or once the next `SyncGroup` succeeds.
+    previously_owned: Vec<TopicPartition>,
     leader: bool,
     protocol: RebalanceProtocol,
     /// Partitions this member lost in the last sync and must give up before
@@ -124,6 +129,7 @@ impl GroupMember {
             state: MemberState::Unjoined,
             topics,
             assignment: Vec::new(),
+            previously_owned: Vec::new(),
             leader: false,
             protocol: RebalanceProtocol::Eager,
             lost: Vec::new(),
@@ -224,13 +230,18 @@ impl GroupMember {
     /// The subscription this member sends in `JoinGroup`.
     #[must_use]
     pub fn subscription(&self) -> Subscription {
+        let owned = if !self.assignment.is_empty() {
+            self.assignment.clone()
+        } else {
+            self.previously_owned.clone()
+        };
         Subscription {
             member_id: self.member_id.clone(),
             topics: self.topics.clone(),
-            // Sent so a sticky assignor can keep what we hold — with the
-            // generation it was true in, so a leader can tell this claim from a
-            // stale one.
-            owned: self.assignment.clone(),
+            // Sent so sticky assignors can keep what we hold (or just held
+            // before an eager revocation) — dated with the generation it was
+            // true in, so a leader can tell this claim from a stale one.
+            owned,
             generation: self.generation,
         }
     }
@@ -241,6 +252,8 @@ impl GroupMember {
         if topics != self.topics {
             self.topics = topics;
             self.revoke_and_rejoin();
+            self.previously_owned
+                .retain(|tp| self.topics.contains(&tp.topic));
         }
     }
 
@@ -336,6 +349,7 @@ impl GroupMember {
                 }
                 self.assignment = assigned;
                 self.assignment.sort();
+                self.previously_owned.clear();
                 self.state = MemberState::Stable;
 
                 if !self.lost.is_empty() {
@@ -440,6 +454,7 @@ impl GroupMember {
     fn fence_and_clear(&mut self) {
         self.member_id.clear();
         self.generation = NO_GENERATION;
+        self.previously_owned.clear();
         self.lost.extend(std::mem::take(&mut self.assignment));
         self.lost.sort();
         self.lost.dedup();
@@ -469,10 +484,16 @@ impl GroupMember {
             // Eager gives up everything, so everything is what was lost. Saying
             // so here means a caller can act on one list whichever protocol is
             // in use, instead of inferring "all of them" from the absence of
-            // one.
-            self.lost.extend(std::mem::take(&mut self.assignment));
-            self.lost.sort();
-            self.lost.dedup();
+            // one. Remember the revoked set in `previously_owned` so an eager
+            // `StickyAssignor` still advertises its KIP-341 ownership claim in
+            // the subsequent `JoinGroup` while active fetching stays empty.
+            let revoked = std::mem::take(&mut self.assignment);
+            if !revoked.is_empty() {
+                self.previously_owned = revoked.clone();
+                self.lost.extend(revoked);
+                self.lost.sort();
+                self.lost.dedup();
+            }
         }
         self.pending_members.clear();
         // **The generation is not cleared.** A member belongs to the generation
@@ -909,5 +930,33 @@ mod tests {
             m.on_join(codes::UNKNOWN_MEMBER_ID, -1, "", "", vec![]);
             assert_eq!(m.take_lost(), vec![tp(0), tp(1)]);
         }
+    }
+
+    /// Regression test: under eager rebalance (`StickyAssignor`), revoking
+    /// partitions before `JoinGroup` must clear active `assignment()` while
+    /// preserving KIP-341 `subscription().owned` + `generation` until fenced or
+    /// re-assigned, so eager sticky assignment actually preserves stickiness.
+    #[test]
+    fn eager_rebalance_revokes_active_assignment_but_preserves_sticky_claim() {
+        let mut m = member();
+        m.on_join(codes::NONE, 2, "m-1", "m-2", vec![]);
+        m.on_sync(codes::NONE, vec![tp(0), tp(2), tp(4)]);
+
+        m.on_heartbeat(codes::REBALANCE_IN_PROGRESS);
+        assert!(m.assignment().is_empty(), "active fetching must stop");
+        assert_eq!(m.take_lost(), vec![tp(0), tp(2), tp(4)]);
+
+        let sub = m.subscription();
+        assert_eq!(sub.generation, 2);
+        assert_eq!(sub.owned, vec![tp(0), tp(2), tp(4)]);
+
+        // A transient join retry before SyncGroup must not erase the claim.
+        m.on_join(codes::REBALANCE_IN_PROGRESS, -1, "", "", vec![]);
+        assert_eq!(m.subscription().owned, vec![tp(0), tp(2), tp(4)]);
+
+        // Fencing clears the claim completely.
+        m.on_join(codes::UNKNOWN_MEMBER_ID, -1, "", "", vec![]);
+        assert!(m.subscription().owned.is_empty());
+        assert_eq!(m.subscription().generation, NO_GENERATION);
     }
 }
