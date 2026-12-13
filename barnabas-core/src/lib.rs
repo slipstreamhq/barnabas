@@ -41,6 +41,7 @@ pub mod metadata;
 pub mod partitioner;
 pub mod producer;
 pub mod records;
+pub mod share;
 pub mod telemetry;
 
 pub use conn::{Connection, PendingResponse};
@@ -54,6 +55,10 @@ pub use member::{GroupMember, MemberState, RebalanceProtocol, Step};
 pub use metadata::{BrokerAddr, Metadata};
 pub use partitioner::Partitioner;
 pub use producer::{ProducerIdentity, ProducerState, SequenceRange, TxnState};
+pub use share::{
+    AcknowledgeType, AcquiredRecord, ShareGroupMember, ShareHeartbeatFields, ShareHeartbeatOutcome,
+    ShareMemberState,
+};
 pub use telemetry::{
     TelemetryBatchState, TelemetryMetric, TelemetryMetricKind, TelemetrySubscription,
 };
@@ -171,6 +176,14 @@ impl ErrorCode {
     pub const TELEMETRY_TOO_LARGE: Self = Self(118);
     /// Request throttled due to quota violation (`THROTTLING_QUOTA_EXCEEDED`).
     pub const THROTTLING_QUOTA_EXCEEDED: Self = Self(89);
+    /// KIP-932 share session id/member not found on broker (reset epoch to 0).
+    pub const SHARE_SESSION_NOT_FOUND: Self = Self(121);
+    /// KIP-932 share session epoch mismatch (reset epoch to 0).
+    pub const INVALID_SHARE_SESSION_EPOCH: Self = Self(122);
+    /// KIP-932 record acknowledgement failed because lock expired or state changed.
+    pub const INVALID_RECORD_STATE: Self = Self(126);
+    /// KIP-932 broker share session limit reached.
+    pub const SHARE_SESSION_LIMIT_REACHED: Self = Self(129);
 
     #[must_use]
     pub fn is_ok(self) -> bool {

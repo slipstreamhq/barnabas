@@ -1226,6 +1226,15 @@ impl<T: Transport> Cluster<T> {
             && self.supports_api(ApiKey::PushTelemetry)
     }
 
+    /// Whether this cluster advertises KIP-932 Share Groups
+    /// (`ShareGroupHeartbeat` 76, `ShareFetch` 78, `ShareAcknowledge` 79).
+    #[must_use]
+    pub fn supports_share_groups(&self) -> bool {
+        self.supports_api(ApiKey::ShareGroupHeartbeat)
+            && self.supports_api(ApiKey::ShareFetch)
+            && self.supports_api(ApiKey::ShareAcknowledge)
+    }
+
     /// Fetches the broker-assigned KIP-714 `client_instance_id` (UUID v4),
     /// caching it for subsequent calls.
     ///

@@ -48,6 +48,7 @@ mod join;
 pub mod msk_iam;
 pub mod producer;
 pub mod sasl;
+pub mod share_consumer;
 pub mod telemetry;
 mod timeout;
 
@@ -62,6 +63,7 @@ pub use gssapi::{GssapiConfig, GssapiCredentialsSource};
 pub use msk_iam::{AwsCredentials, AwsCredentialsProvider, MskIamConfig};
 pub use producer::{Producer, ProducerRecord};
 pub use sasl::{Credentials, OAuthToken, OAuthTokenProvider, SaslMechanism};
+pub use share_consumer::{ShareConsumer, ShareConsumerBuilder, ShareRecord};
 pub use telemetry::{TelemetryPushOutcome, TelemetryReporter};
 
 use barnabas_core::{Disposition, ErrorCode};
