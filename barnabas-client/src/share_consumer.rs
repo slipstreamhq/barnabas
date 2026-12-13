@@ -408,6 +408,15 @@ impl<T: Transport> ShareConsumer<T> {
 
             let mut session = self.sessions.remove(&addr).unwrap_or_default();
             let full_session = session.epoch == 0;
+            if full_session {
+                // KIP-932: an initial ShareFetch (share_session_epoch == 0) cannot
+                // carry acknowledgement_batches; any prior session's locks were
+                // already released by the broker when the session ended/expired.
+                for (_, tp) in &broker_tps {
+                    self.pending_acks.remove(tp);
+                    self.unacked_acquired.remove(tp);
+                }
+            }
 
             let forgotten: Vec<(Uuid, i32)> = if full_session {
                 Vec::new()
