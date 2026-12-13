@@ -134,6 +134,14 @@ impl<T: Transport> Admin<T> {
         &mut self.cluster
     }
 
+    /// Returns the broker-assigned KIP-714 `client_instance_id` (UUID v4).
+    ///
+    /// # Errors
+    /// If `GetTelemetrySubscriptions` fails.
+    pub async fn client_instance_id(&mut self) -> Result<uuid::Uuid> {
+        self.cluster.client_instance_id().await
+    }
+
     /// Send a request to the controller, re-discovering it on `NOT_CONTROLLER`
     /// or a dropped controller connection, and building the request for the
     /// controller's negotiated protocol version.

@@ -494,6 +494,7 @@ pub struct Cluster<T: Transport> {
     metadata_max_age: Duration,
     request_timeout: Duration,
     credentials: Option<Credentials>,
+    client_instance_id: Option<uuid::Uuid>,
 }
 
 impl<T: Transport> Cluster<T> {
@@ -527,6 +528,7 @@ impl<T: Transport> Cluster<T> {
             metadata: Metadata::new(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             credentials,
+            client_instance_id: None,
             allow_auto_topic_creation: true,
             refreshed_at: HashMap::new(),
             metadata_max_age: Duration::from_secs(300),
@@ -1214,6 +1216,55 @@ impl<T: Transport> Cluster<T> {
     #[must_use]
     pub fn supports_kip848(&self) -> bool {
         self.supports_api(ApiKey::ConsumerGroupHeartbeat)
+    }
+
+    /// Whether this cluster advertises KIP-714 Client Telemetry
+    /// (`GetTelemetrySubscriptions` API 71 and `PushTelemetry` API 72).
+    #[must_use]
+    pub fn supports_telemetry(&self) -> bool {
+        self.supports_api(ApiKey::GetTelemetrySubscriptions)
+            && self.supports_api(ApiKey::PushTelemetry)
+    }
+
+    /// Fetches the broker-assigned KIP-714 `client_instance_id` (UUID v4),
+    /// caching it for subsequent calls.
+    ///
+    /// # Errors
+    /// If the broker rejects `GetTelemetrySubscriptions` or is unreachable.
+    pub async fn client_instance_id(&mut self) -> Result<uuid::Uuid> {
+        if let Some(id) = self.client_instance_id {
+            return Ok(id);
+        }
+        let resp = self
+            .get_telemetry_subscriptions(uuid::Uuid::nil())
+            .await?;
+        check("GetTelemetrySubscriptions", resp.error_code)?;
+        self.client_instance_id = Some(resp.client_instance_id);
+        Ok(resp.client_instance_id)
+    }
+
+    /// Sends a raw KIP-714 `GetTelemetrySubscriptions` (API 71 v0) request to
+    /// any available broker.
+    ///
+    /// # Errors
+    /// If no broker answers.
+    pub async fn get_telemetry_subscriptions(
+        &mut self,
+        client_instance_id: uuid::Uuid,
+    ) -> Result<kafka_protocol::messages::GetTelemetrySubscriptionsResponse> {
+        crate::telemetry::call_get_telemetry_subscriptions(self, client_instance_id).await
+    }
+
+    /// Sends a raw KIP-714 `PushTelemetry` (API 72 v0) request to any
+    /// available broker.
+    ///
+    /// # Errors
+    /// If no broker answers.
+    pub async fn push_telemetry(
+        &mut self,
+        req: &kafka_protocol::messages::PushTelemetryRequest,
+    ) -> Result<kafka_protocol::messages::PushTelemetryResponse> {
+        crate::telemetry::call_push_telemetry(self, req).await
     }
 
     /// Check whether the coordinator connection at `addr` advertises `api_key`

@@ -62,6 +62,16 @@ pub struct Kip848HeartbeatRecord {
     pub owned_partitions: Option<Vec<i32>>,
 }
 
+/// Recorded summary of one KIP-714 `PushTelemetryRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryPushRecord {
+    pub client_instance_id: uuid::Uuid,
+    pub subscription_id: i32,
+    pub terminating: bool,
+    pub compression_type: i8,
+    pub metrics: Bytes,
+}
+
 /// What the simulated cluster did, so a test can assert on behaviour rather
 /// than only on the client's return value.
 #[derive(Debug, Default)]
@@ -97,6 +107,8 @@ pub struct Journal {
     pub kip848_heartbeats: Vec<Kip848HeartbeatRecord>,
     /// `(version, member_epoch)` observed on `OffsetFetchRequest`.
     pub offset_fetch_epochs: Vec<(i16, i32)>,
+    /// Recorded KIP-714 `PushTelemetryRequest` payloads.
+    pub telemetry_pushes: Vec<TelemetryPushRecord>,
     /// Number of times `Sim::sleep` was awaited.
     pub sleeps: usize,
 }
@@ -121,6 +133,14 @@ pub struct Close {
 pub struct Hang {
     pub api: ApiKey,
     pub times: usize,
+}
+
+struct SimTelemetrySub {
+    subscription_id: i32,
+    requested_metrics: Vec<String>,
+    accepted_codecs: Vec<i8>,
+    max_bytes: i32,
+    delta_temporality: bool,
 }
 
 #[derive(Default)]
@@ -182,6 +202,10 @@ struct World {
     oauth_error_challenge: Option<String>,
     /// `session_lifetime_ms` returned in `SaslAuthenticateResponse`.
     sasl_session_lifetime_ms: i64,
+    /// KIP-714 scripted subscription state.
+    telemetry_sub: Option<SimTelemetrySub>,
+    /// Assigned KIP-714 `client_instance_id`.
+    telemetry_client_id: Option<uuid::Uuid>,
 }
 
 thread_local! {
@@ -208,6 +232,25 @@ pub fn start_with(faults: Vec<Fault>, closes: Vec<Close>, hangs: Vec<Hang>) {
 /// Configure `ApiVersions` ranges advertised by the simulated broker.
 pub fn set_api_versions(versions: Vec<(ApiKey, i16, i16)>) {
     WORLD.with(|w| w.borrow_mut().api_versions = versions);
+}
+
+/// Configure the simulated broker's KIP-714 telemetry subscription.
+pub fn set_telemetry_subscription(
+    subscription_id: i32,
+    requested_metrics: Vec<String>,
+    accepted_codecs: Vec<i8>,
+    telemetry_max_bytes: i32,
+    delta_temporality: bool,
+) {
+    WORLD.with(|w| {
+        w.borrow_mut().telemetry_sub = Some(SimTelemetrySub {
+            subscription_id,
+            requested_metrics,
+            accepted_codecs,
+            max_bytes: telemetry_max_bytes,
+            delta_temporality,
+        });
+    });
 }
 
 /// Drop the connection AFTER persisting the next `n` `Produce` requests.
@@ -1219,6 +1262,58 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
                     topic
                 })
                 .collect();
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::GetTelemetrySubscriptions => {
+            let req = GetTelemetrySubscriptionsRequest::decode(&mut buf, version)
+                .expect("get telemetry subscriptions");
+            let cid = if !req.client_instance_id.is_nil() {
+                req.client_instance_id
+            } else {
+                *world
+                    .telemetry_client_id
+                    .get_or_insert_with(|| uuid::Uuid::from_u128(0x0102_0304_0506_4708_890a_0b0c_0d0e_0f10))
+            };
+            let mut r = GetTelemetrySubscriptionsResponse::default();
+            r.error_code = fault.unwrap_or(0);
+            r.client_instance_id = cid;
+            if let Some(ref sub) = world.telemetry_sub {
+                r.subscription_id = sub.subscription_id;
+                r.requested_metrics = sub
+                    .requested_metrics
+                    .iter()
+                    .map(|m| StrBytes::from_string(m.clone()))
+                    .collect();
+                r.accepted_compression_types = sub.accepted_codecs.clone();
+                r.push_interval_ms = 100;
+                r.telemetry_max_bytes = sub.max_bytes;
+                r.delta_temporality = sub.delta_temporality;
+            }
+            encode(api_key, version, &header, &r)
+        }
+        ApiKey::PushTelemetry => {
+            let req = PushTelemetryRequest::decode(&mut buf, version).expect("push telemetry");
+            world.journal.telemetry_pushes.push(TelemetryPushRecord {
+                client_instance_id: req.client_instance_id,
+                subscription_id: req.subscription_id,
+                terminating: req.terminating,
+                compression_type: req.compression_type,
+                metrics: req.metrics,
+            });
+            let mut r = PushTelemetryResponse::default();
+            let active_sub_id = world
+                .telemetry_sub
+                .as_ref()
+                .map(|t| t.subscription_id)
+                .unwrap_or(0);
+            if let Some(code) = fault {
+                r.error_code = code;
+                if code == 89 {
+                    r.throttle_time_ms = 250;
+                }
+            } else if req.subscription_id != active_sub_id {
+                r.error_code = 117; // UNKNOWN_SUBSCRIPTION_ID
+            }
             encode(api_key, version, &header, &r)
         }
         other => panic!("the simulator was not taught {other:?}"),

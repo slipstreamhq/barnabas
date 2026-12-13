@@ -361,6 +361,14 @@ impl<T: Transport> Producer<T> {
         self.state.state()
     }
 
+    /// Returns the broker-assigned KIP-714 `client_instance_id` (UUID v4).
+    ///
+    /// # Errors
+    /// If `GetTelemetrySubscriptions` fails.
+    pub async fn client_instance_id(&mut self) -> Result<uuid::Uuid> {
+        self.cluster.client_instance_id().await
+    }
+
     // ── coordinator routing ────────────────────────────────────────────────
 
     /// Find the transaction coordinator for this producer's transactional id.

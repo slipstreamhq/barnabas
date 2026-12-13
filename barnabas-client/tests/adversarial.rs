@@ -3603,3 +3603,121 @@ fn aws_msk_iam_enforces_tls_and_rotates_sts_credentials_on_session_refresh() {
         assert!(msg.ends_with(b"\x01\x01"));
     }
 }
+
+/// KIP-714 client telemetry end-to-end test: UUID assignment, prefix filtering,
+/// delta counter computation, Zstd compression, automatic re-subscription on
+/// `UNKNOWN_SUBSCRIPTION_ID (117)`, `THROTTLING_QUOTA_EXCEEDED (89)` handling,
+/// `telemetry_max_bytes` pre-flight cap, and `terminating = true` final flush.
+#[test]
+fn kip714_telemetry_subscription_push_resubscribe_throttle_and_terminate() {
+    use barnabas_client::{TelemetryPushOutcome, TelemetryReporter};
+    use barnabas_core::telemetry::{
+        TelemetryMetric, TELEMETRY_COMPRESSION_GZIP, TELEMETRY_COMPRESSION_ZSTD,
+    };
+
+    sim::start(vec![Fault {
+        api: ApiKey::PushTelemetry,
+        code: 89, // THROTTLING_QUOTA_EXCEEDED on the 4th wire push (push #3)
+        times: 1,
+        after: 3,
+    }]);
+    sim::set_telemetry_subscription(
+        10,
+        vec![String::from("org.apache.kafka.producer.")],
+        vec![TELEMETRY_COMPRESSION_GZIP, TELEMETRY_COMPRESSION_ZSTD],
+        65_536,
+        true,
+    );
+
+    drive(async {
+        let mut cluster = barnabas_client::Cluster::connect(Sim, &bootstrap(), "sim-tel")
+            .await
+            .expect("cluster");
+        assert!(cluster.supports_telemetry());
+
+        let mut reporter = TelemetryReporter::new("sim-tel")
+            .with_resource_attribute("service.name", "orders");
+        let sub = reporter
+            .sync_subscription(&mut cluster)
+            .await
+            .expect("sync subscription");
+        assert!(!sub.client_instance_id.is_nil());
+        assert_eq!(sub.subscription_id, 10);
+        assert_eq!(reporter.client_instance_id(), Some(sub.client_instance_id));
+
+        // 1st push: producer metric matches prefix, consumer metric filtered out.
+        let m1 = vec![
+            TelemetryMetric::counter("org.apache.kafka.producer.record.send.total", 10.0),
+            TelemetryMetric::gauge("org.apache.kafka.consumer.records.lag.max", 999.0),
+        ];
+        let out1 = reporter
+            .push(&mut cluster, &m1, false)
+            .await
+            .expect("push 1");
+        assert!(matches!(
+            out1,
+            TelemetryPushOutcome::Pushed {
+                compression_type: TELEMETRY_COMPRESSION_ZSTD,
+                bytes_sent,
+            } if bytes_sent > 0
+        ));
+
+        // Broker rotates subscription_id 10 -> 11 mid-flight: reporter gets 117,
+        // automatically re-fetches GetTelemetrySubscriptions, and retries PushTelemetry!
+        sim::set_telemetry_subscription(
+            11,
+            vec![String::from("*")],
+            vec![TELEMETRY_COMPRESSION_GZIP],
+            65_536,
+            true,
+        );
+        let m2 = vec![TelemetryMetric::counter(
+            "org.apache.kafka.producer.record.send.total",
+            35.0,
+        )];
+        let out2 = reporter
+            .push(&mut cluster, &m2, false)
+            .await
+            .expect("push 2 auto-resubscribe");
+        assert!(matches!(
+            out2,
+            TelemetryPushOutcome::Pushed {
+                compression_type: TELEMETRY_COMPRESSION_GZIP,
+                ..
+            }
+        ));
+
+        // 3rd push hits scripted THROTTLING_QUOTA_EXCEEDED (89).
+        let out3 = reporter
+            .push(&mut cluster, &m2, false)
+            .await
+            .expect("push 3 throttle");
+        assert!(matches!(out3, TelemetryPushOutcome::Throttled { .. }));
+
+        // Final terminating push succeeds with terminating=true.
+        let out4 = reporter
+            .terminate(&mut cluster, &m2)
+            .await
+            .expect("terminate push");
+        assert!(matches!(out4, TelemetryPushOutcome::Pushed { .. }));
+        assert_eq!(reporter.push_count(), 3);
+
+        // Oversized telemetry_max_bytes rejected client-side before sending.
+        sim::set_telemetry_subscription(12, vec![String::from("*")], vec![0], 16, false);
+        let _ = reporter.sync_subscription(&mut cluster).await.unwrap();
+        let err = reporter
+            .push(&mut cluster, &m2, false)
+            .await
+            .expect_err("payload exceeding telemetry_max_bytes must error");
+        assert!(matches!(err, barnabas_client::Error::Core(_)));
+    });
+
+    let j = journal();
+    assert_eq!(j.count(ApiKey::GetTelemetrySubscriptions), 3);
+    // Push #1 (sub 10 ok), Push #2a (sub 10 -> 117), Push #2b (sub 11 ok), Push #3 (89), Push #4 (terminating=true).
+    assert_eq!(j.telemetry_pushes.len(), 5);
+    assert_eq!(j.telemetry_pushes[0].subscription_id, 10);
+    assert_eq!(j.telemetry_pushes[1].subscription_id, 10);
+    assert_eq!(j.telemetry_pushes[2].subscription_id, 11);
+    assert!(j.telemetry_pushes[4].terminating);
+}

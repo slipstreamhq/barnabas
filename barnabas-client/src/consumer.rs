@@ -611,6 +611,14 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         self.cluster.supports_kip848()
     }
 
+    /// Returns the broker-assigned KIP-714 `client_instance_id` (UUID v4).
+    ///
+    /// # Errors
+    /// If `GetTelemetrySubscriptions` fails.
+    pub async fn client_instance_id(&mut self) -> Result<uuid::Uuid> {
+        self.cluster.client_instance_id().await
+    }
+
     /// Configure the consumer `rack_id` sent in KIP-848 `ConsumerGroupHeartbeat`
     /// requests (for rack-aware server-side assignment).
     ///

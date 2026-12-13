@@ -41,6 +41,7 @@ pub mod metadata;
 pub mod partitioner;
 pub mod producer;
 pub mod records;
+pub mod telemetry;
 
 pub use conn::{Connection, PendingResponse};
 pub use consumer::{FetchPosition, IsolationLevel};
@@ -53,6 +54,9 @@ pub use member::{GroupMember, MemberState, RebalanceProtocol, Step};
 pub use metadata::{BrokerAddr, Metadata};
 pub use partitioner::Partitioner;
 pub use producer::{ProducerIdentity, ProducerState, SequenceRange, TxnState};
+pub use telemetry::{
+    TelemetryBatchState, TelemetryMetric, TelemetryMetricKind, TelemetrySubscription,
+};
 
 /// Everything that can go wrong in the core.
 ///
@@ -161,6 +165,12 @@ impl ErrorCode {
     /// Offset commit carried a stale KIP-848 member epoch while the member is
     /// still active at a newer epoch.
     pub const STALE_MEMBER_EPOCH: Self = Self(113);
+    /// KIP-714 `PushTelemetry` subscription id no longer matches broker state.
+    pub const UNKNOWN_SUBSCRIPTION_ID: Self = Self(117);
+    /// KIP-714 `PushTelemetry` payload exceeded `telemetry_max_bytes`.
+    pub const TELEMETRY_TOO_LARGE: Self = Self(118);
+    /// Request throttled due to quota violation (`THROTTLING_QUOTA_EXCEEDED`).
+    pub const THROTTLING_QUOTA_EXCEEDED: Self = Self(89);
 
     #[must_use]
     pub fn is_ok(self) -> bool {
