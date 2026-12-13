@@ -36,6 +36,9 @@ use crate::{check, Error, Result, Transport};
 
 /// Attempts for a request whose disposition says "retry" or "re-discover".
 const MAX_RETRIES: usize = 20;
+/// Attempts while waiting for newly created topics/partitions to become visible
+/// in broker metadata (up to ~5 s at 50 ms backoff).
+const METADATA_VISIBILITY_RETRIES: usize = 100;
 const BACKOFF: Duration = Duration::from_millis(50);
 
 /// `NOT_CONTROLLER`. Named because the whole controller-routing rule turns on
@@ -272,12 +275,12 @@ impl<T: Transport> Admin<T> {
         // zero. Every caller would otherwise write this loop, and the ones who
         // forgot would have a test that fails once a fortnight.
         for topic in topics {
-            for attempt in 0..MAX_RETRIES {
+            for attempt in 0..METADATA_VISIBILITY_RETRIES {
                 let _ = self.cluster.refresh_metadata(&topic.name).await;
                 if self.cluster.metadata().partition_count(&topic.name) >= topic.partitions {
                     break;
                 }
-                if attempt + 1 == MAX_RETRIES {
+                if attempt + 1 == METADATA_VISIBILITY_RETRIES {
                     return Err(Error::NoLeader {
                         topic: topic.name.clone(),
                         partition: -1,
@@ -397,12 +400,12 @@ impl<T: Transport> Admin<T> {
             .await?;
 
         // As in [`Self::create_topics`]: visible, not merely accepted.
-        for attempt in 0..MAX_RETRIES {
+        for attempt in 0..METADATA_VISIBILITY_RETRIES {
             let _ = self.cluster.refresh_metadata(topic).await;
             if self.cluster.metadata().partition_count(topic) >= count {
                 return Ok(());
             }
-            if attempt + 1 == MAX_RETRIES {
+            if attempt + 1 == METADATA_VISIBILITY_RETRIES {
                 return Err(Error::NoLeader {
                     topic: topic.to_owned(),
                     partition: -1,
