@@ -164,6 +164,21 @@ impl barnabas_client::Transport for GlommioTls {
     fn is_encrypted(&self) -> bool {
         true
     }
+
+    async fn tcp_framed_exchange(
+        &self,
+        addr: &str,
+        payload: &[u8],
+        max_response_bytes: usize,
+    ) -> io::Result<Vec<u8>> {
+        <Glommio as barnabas_client::Transport>::tcp_framed_exchange(
+            &Glommio,
+            addr,
+            payload,
+            max_response_bytes,
+        )
+        .await
+    }
 }
 
 /// A cluster handle over TLS.

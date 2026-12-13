@@ -152,7 +152,8 @@ impl<T: Transport> Broker<T> {
         // broker on a SASL listener rejects every other request until it has
         // happened.
         if let Some(credentials) = credentials {
-            me.authenticate(credentials, addr, timeout).await?;
+            me.authenticate(transport, credentials, addr, timeout)
+                .await?;
         }
 
         Ok(me)
@@ -165,6 +166,7 @@ impl<T: Transport> Broker<T> {
     /// the protocol, which is unframed, undiagnosable, and not supported here.
     async fn authenticate(
         &mut self,
+        transport: &T,
         credentials: &Credentials,
         addr: &str,
         timeout: Duration,
@@ -233,6 +235,35 @@ impl<T: Transport> Broker<T> {
                     )));
                 }
                 self.record_auth_lifetime(lifetime_ms);
+            }
+            SaslMechanism::Gssapi => {
+                #[cfg(feature = "gssapi")]
+                {
+                    let cfg = credentials.gssapi_config().ok_or_else(|| {
+                        Error::Sasl(String::from(
+                            "GSSAPI credentials missing GssapiConfig (construct via Credentials::gssapi)",
+                        ))
+                    })?;
+                    let (mut initiator, init_token) =
+                        crate::gssapi::GssapiInitiator::start(transport, cfg, addr, timeout)
+                            .await?;
+                    let (ap_rep_token, _) = self.sasl_exchange(init_token, addr, timeout).await?;
+                    initiator.verify_server_ap_rep(&ap_rep_token)?;
+
+                    // RFC 4752 §3.1: once the client's GSS context is complete, send an empty
+                    // token so the server emits its wrapped 4-byte security-layer offer.
+                    let (server_wrap, _) = self.sasl_exchange(Vec::new(), addr, timeout).await?;
+                    let client_wrap = initiator.negotiate_security_layer(&server_wrap)?;
+                    let (_, lifetime_ms) = self.sasl_exchange(client_wrap, addr, timeout).await?;
+                    self.record_auth_lifetime(lifetime_ms);
+                }
+                #[cfg(not(feature = "gssapi"))]
+                {
+                    let _ = transport;
+                    return Err(Error::Sasl(String::from(
+                        "SASL/GSSAPI requires enabling the `gssapi` Cargo feature",
+                    )));
+                }
             }
         }
         Ok(())

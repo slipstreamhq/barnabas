@@ -184,6 +184,21 @@ impl barnabas_client::Transport for TokioTls {
     fn is_encrypted(&self) -> bool {
         true
     }
+
+    async fn tcp_framed_exchange(
+        &self,
+        addr: &str,
+        payload: &[u8],
+        max_response_bytes: usize,
+    ) -> io::Result<Vec<u8>> {
+        <Tokio as barnabas_client::Transport>::tcp_framed_exchange(
+            &Tokio,
+            addr,
+            payload,
+            max_response_bytes,
+        )
+        .await
+    }
 }
 
 /// A cluster handle over TLS.

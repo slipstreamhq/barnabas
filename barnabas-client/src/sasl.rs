@@ -50,6 +50,8 @@ pub enum SaslMechanism {
     /// Bearer token authentication (RFC 7628 / KIP-255). **Sends a bearer
     /// token in the clear** — pair it with TLS.
     OAuthBearer,
+    /// Kerberos 5 GSS-API authentication (RFC 4752 / RFC 4121).
+    Gssapi,
 }
 
 impl SaslMechanism {
@@ -61,6 +63,7 @@ impl SaslMechanism {
             Self::ScramSha256 => "SCRAM-SHA-256",
             Self::ScramSha512 => "SCRAM-SHA-512",
             Self::OAuthBearer => "OAUTHBEARER",
+            Self::Gssapi => "GSSAPI",
         }
     }
 
@@ -139,6 +142,8 @@ pub struct Credentials {
     pub password: String,
     oauth_extensions: BTreeMap<String, String>,
     oauth_provider: Option<OAuthTokenProvider>,
+    #[cfg(feature = "gssapi")]
+    gssapi_config: Option<crate::gssapi::GssapiConfig>,
 }
 
 impl Drop for Credentials {
@@ -155,12 +160,14 @@ impl std::fmt::Debug for Credentials {
     /// leaks a credential into a log is a security bug that looks like a
     /// convenience.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credentials")
-            .field("mechanism", &self.mechanism)
+        let mut s = f.debug_struct("Credentials");
+        s.field("mechanism", &self.mechanism)
             .field("username", &self.username)
             .field("password", &"<redacted>")
-            .field("has_oauth_provider", &self.oauth_provider.is_some())
-            .finish()
+            .field("has_oauth_provider", &self.oauth_provider.is_some());
+        #[cfg(feature = "gssapi")]
+        s.field("gssapi_config", &self.gssapi_config);
+        s.finish()
     }
 }
 
@@ -174,6 +181,8 @@ impl Credentials {
             password: password.into(),
             oauth_extensions: BTreeMap::new(),
             oauth_provider: None,
+            #[cfg(feature = "gssapi")]
+            gssapi_config: None,
         }
     }
 
@@ -185,6 +194,8 @@ impl Credentials {
             password: password.into(),
             oauth_extensions: BTreeMap::new(),
             oauth_provider: None,
+            #[cfg(feature = "gssapi")]
+            gssapi_config: None,
         }
     }
 
@@ -196,6 +207,8 @@ impl Credentials {
             password: password.into(),
             oauth_extensions: BTreeMap::new(),
             oauth_provider: None,
+            #[cfg(feature = "gssapi")]
+            gssapi_config: None,
         }
     }
 
@@ -223,6 +236,8 @@ impl Credentials {
             password: token.into(),
             oauth_extensions: extensions,
             oauth_provider: None,
+            #[cfg(feature = "gssapi")]
+            gssapi_config: None,
         }
     }
 
@@ -236,7 +251,31 @@ impl Credentials {
             password: String::new(),
             oauth_extensions: BTreeMap::new(),
             oauth_provider: Some(provider),
+            #[cfg(feature = "gssapi")]
+            gssapi_config: None,
         }
+    }
+
+    /// Pure-Rust Kerberos 5 `SASL/GSSAPI` credentials (RFC 4752 / RFC 4121).
+    #[cfg(feature = "gssapi")]
+    #[must_use]
+    pub fn gssapi(config: crate::gssapi::GssapiConfig) -> Self {
+        Self {
+            mechanism: SaslMechanism::Gssapi,
+            username: config.principal.clone().unwrap_or_default(),
+            password: String::new(),
+            oauth_extensions: BTreeMap::new(),
+            oauth_provider: None,
+            gssapi_config: Some(config),
+        }
+    }
+
+    /// Returns the Kerberos `GSSAPI` configuration if this credential uses
+    /// [`SaslMechanism::Gssapi`].
+    #[cfg(feature = "gssapi")]
+    #[must_use]
+    pub fn gssapi_config(&self) -> Option<&crate::gssapi::GssapiConfig> {
+        self.gssapi_config.as_ref()
     }
 
     /// `OAUTHBEARER` for AWS MSK IAM (`AWS_MSK_IAM_OAUTHBEARER`) using static

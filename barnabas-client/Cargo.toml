@@ -11,6 +11,12 @@ readme = "../README.md"
 keywords = ["kafka", "client", "producer", "consumer", "transactions"]
 categories = ["network-programming", "asynchronous"]
 
+[features]
+default = []
+# Pure-Rust Kerberos 5 SASL/GSSAPI authentication (RFC 4120 / 4121 / 4752)
+# without C libkrb5 / libgssapi FFI or any async runtime dependency.
+gssapi = ["dep:kerbcore"]
+
 [dev-dependencies]
 # The simulator speaks the real wire protocol, so it needs the codec and
 # nothing else — no runtime, no sockets.
@@ -30,3 +36,4 @@ sha2           = "0.10"
 getrandom      = "0.3"
 subtle         = "2"
 zeroize        = "1"
+kerbcore       = { version = "0.3", optional = true }

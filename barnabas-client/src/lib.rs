@@ -42,6 +42,8 @@ pub mod cluster;
 pub mod consumer;
 pub mod group;
 pub mod group_kip848;
+#[cfg(feature = "gssapi")]
+pub mod gssapi;
 mod join;
 pub mod msk_iam;
 pub mod producer;
@@ -54,6 +56,8 @@ pub use cluster::Cluster;
 pub use consumer::{Consumer, ConsumerRecords, RebalanceListener, RecordRef, EARLIEST, LATEST};
 pub use group::{ClassicProtocol, GroupMetadata, GroupProtocol, Membership};
 pub use group_kip848::ConsumerGroupProtocol;
+#[cfg(feature = "gssapi")]
+pub use gssapi::{GssapiConfig, GssapiCredentialsSource};
 pub use msk_iam::{AwsCredentials, AwsCredentialsProvider, MskIamConfig};
 pub use producer::{Producer, ProducerRecord};
 pub use sasl::{Credentials, OAuthToken, OAuthTokenProvider, SaslMechanism};
@@ -137,6 +141,66 @@ pub trait Transport: 'static {
     /// credentials because `PLAIN` transmits the password in the clear.
     fn is_encrypted(&self) -> bool {
         false
+    }
+
+    /// Performs a single cleartext 4-byte big-endian length-prefixed TCP
+    /// request/response exchange (RFC 4120 §7.2.2 Kerberos KDC TCP framing).
+    ///
+    /// Plaintext transports use [`Self::connect`] / [`Self::write_all`] /
+    /// [`Self::read_into`] directly. TLS transports (`GlommioTls`, `TokioTls`)
+    /// should override this method to delegate to their underlying plaintext
+    /// transport so `SASL_SSL/GSSAPI` talks cleartext Kerberos TCP to the KDC
+    /// while keeping Kafka broker connections encrypted.
+    fn tcp_framed_exchange(
+        &self,
+        addr: &str,
+        payload: &[u8],
+        max_response_bytes: usize,
+    ) -> impl Future<Output = io::Result<Vec<u8>>> {
+        async move {
+            let mut stream = self.connect(addr).await?;
+            let len = u32::try_from(payload.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "TCP frame exceeds u32::MAX")
+            })?;
+            let mut wire = Vec::with_capacity(4 + payload.len());
+            wire.extend_from_slice(&len.to_be_bytes());
+            wire.extend_from_slice(payload);
+            Self::write_all(&mut stream, &wire).await?;
+
+            let mut buf = bytes::BytesMut::with_capacity(4096);
+            while buf.len() < 4 {
+                let want = 4 - buf.len();
+                let n = Self::read_into(&mut stream, &mut buf, want).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed before sending 4-byte length prefix",
+                    ));
+                }
+            }
+            let resp_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            if resp_len > max_response_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "framed TCP response length {resp_len} exceeds limit {max_response_bytes}"
+                    ),
+                ));
+            }
+            buf.clear();
+            buf.reserve(resp_len);
+            while buf.len() < resp_len {
+                let want = (resp_len - buf.len()).min(64 * 1024);
+                let n = Self::read_into(&mut stream, &mut buf, want).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed mid-frame",
+                    ));
+                }
+            }
+            Ok(buf.to_vec())
+        }
     }
 }
 
