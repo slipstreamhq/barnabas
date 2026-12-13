@@ -239,6 +239,36 @@ impl Credentials {
         }
     }
 
+    /// `OAUTHBEARER` for AWS MSK IAM (`AWS_MSK_IAM_OAUTHBEARER`) using static
+    /// or temporary STS [`crate::msk_iam::AwsCredentials`].
+    ///
+    /// Signs a fresh SigV4 presigned token on every connection and KIP-368
+    /// session refresh. **Requires an encrypted (TLS) transport.**
+    #[must_use]
+    pub fn aws_msk_iam(
+        config: crate::msk_iam::MskIamConfig,
+        creds: crate::msk_iam::AwsCredentials,
+    ) -> Self {
+        Self::aws_msk_iam_provider(config, Arc::new(move || Ok(creds.clone())))
+    }
+
+    /// `OAUTHBEARER` for AWS MSK IAM backed by a dynamic
+    /// [`crate::msk_iam::AwsCredentialsProvider`] (for rotating IAM role / STS
+    /// credentials). **Requires an encrypted (TLS) transport.**
+    #[must_use]
+    pub fn aws_msk_iam_provider(
+        config: crate::msk_iam::MskIamConfig,
+        creds_provider: crate::msk_iam::AwsCredentialsProvider,
+    ) -> Self {
+        let provider: OAuthTokenProvider = Arc::new(move || {
+            let creds = creds_provider()?;
+            config
+                .generate_token(&creds, std::time::SystemTime::now())
+                .map_err(|e| e.to_string())
+        });
+        Self::oauthbearer_provider(provider)
+    }
+
     /// Resolve the current [`OAuthToken`] (calling the provider if configured,
     /// or returning the static token).
     ///

@@ -885,7 +885,7 @@ impl<T: Transport> Producer<T> {
 
             let resp: TxnOffsetCommitResponse = match self
                 .cluster
-                .call_at(&at, ApiKey::TxnOffsetCommit, 3, req)
+                .call_at(&at, ApiKey::TxnOffsetCommit, 4, req)
                 .await
             {
                 Ok(resp) => resp,

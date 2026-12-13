@@ -50,6 +50,18 @@ pub struct Fault {
     pub after: usize,
 }
 
+/// Recorded summary of one KIP-848 `ConsumerGroupHeartbeatRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kip848HeartbeatRecord {
+    pub member_id: String,
+    pub member_epoch: i32,
+    pub instance_id: Option<String>,
+    pub rack_id: Option<String>,
+    pub server_assignor: Option<String>,
+    pub subscribed_topics: Option<Vec<String>>,
+    pub owned_partitions: Option<Vec<i32>>,
+}
+
 /// What the simulated cluster did, so a test can assert on behaviour rather
 /// than only on the client's return value.
 #[derive(Debug, Default)]
@@ -81,6 +93,10 @@ pub struct Journal {
     pub txn_offset_commit_instance_ids: Vec<Option<String>>,
     /// Raw `SaslAuthenticate` payloads received under `OAUTHBEARER`.
     pub oauth_auth_bytes: Vec<Bytes>,
+    /// Recorded KIP-848 `ConsumerGroupHeartbeatRequest` summaries.
+    pub kip848_heartbeats: Vec<Kip848HeartbeatRecord>,
+    /// `(version, member_epoch)` observed on `OffsetFetchRequest`.
+    pub offset_fetch_epochs: Vec<(i16, i32)>,
     /// Number of times `Sim::sleep` was awaited.
     pub sleeps: usize,
 }
@@ -142,6 +158,9 @@ struct World {
     sync_queue: VecDeque<(i16, Vec<i32>)>,
     /// `Heartbeat` error codes.
     heartbeat_queue: VecDeque<i16>,
+    /// Scripted KIP-848 `ConsumerGroupHeartbeat` responses:
+    /// `(error_code, member_epoch, heartbeat_interval_ms, Option<Vec<i32>> partitions of "t")`.
+    kip848_queue: VecDeque<(i16, i32, i32, Option<Vec<i32>>)>,
     /// Committed offsets stored by partition.
     committed_offsets: std::collections::HashMap<i32, i64>,
     journal: Journal,
@@ -252,6 +271,27 @@ pub fn push_sync(error_code: i16, partitions: Vec<i32>) {
 pub fn push_heartbeat(error_code: i16) {
     WORLD.with(|w| w.borrow_mut().heartbeat_queue.push_back(error_code));
 }
+
+/// Queue a scripted KIP-848 `ConsumerGroupHeartbeat` response for topic `"t"`.
+pub fn push_kip848(
+    error_code: i16,
+    member_epoch: i32,
+    heartbeat_interval_ms: i32,
+    partitions: Option<Vec<i32>>,
+) {
+    WORLD.with(|w| {
+        w.borrow_mut().kip848_queue.push_back((
+            error_code,
+            member_epoch,
+            heartbeat_interval_ms,
+            partitions,
+        ))
+    });
+}
+
+/// Deterministic non-nil UUID assigned to simulated topic `"t"`.
+pub const SIM_TOPIC_T_UUID: uuid::Uuid =
+    uuid::Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
 
 /// Pre-seed a committed offset for partition `p` on topic `"t"`.
 pub fn set_committed_offset(partition: i32, offset: i64) {
@@ -908,34 +948,122 @@ fn handle(world: &mut World, wire: &[u8]) -> Answer {
             r.error_code = fault.unwrap_or(0);
             encode(api_key, version, &header, &r)
         }
+        ApiKey::ConsumerGroupHeartbeat => {
+            let req = ConsumerGroupHeartbeatRequest::decode(&mut buf, version)
+                .expect("consumer group heartbeat");
+            let owned: Option<Vec<i32>> = req.topic_partitions.as_ref().map(|tps| {
+                let mut ps: Vec<i32> = tps
+                    .iter()
+                    .flat_map(|tp| tp.partitions.iter().copied())
+                    .collect();
+                ps.sort_unstable();
+                ps
+            });
+            world.journal.kip848_heartbeats.push(Kip848HeartbeatRecord {
+                member_id: req.member_id.to_string(),
+                member_epoch: req.member_epoch,
+                instance_id: req.instance_id.as_ref().map(|s| s.to_string()),
+                rack_id: req.rack_id.as_ref().map(|s| s.to_string()),
+                server_assignor: req.server_assignor.as_ref().map(|s| s.to_string()),
+                subscribed_topics: req
+                    .subscribed_topic_names
+                    .as_ref()
+                    .map(|ts| ts.iter().map(|t| t.0.to_string()).collect()),
+                owned_partitions: owned,
+            });
+            let (err, epoch, interval_ms, parts) = world
+                .kip848_queue
+                .pop_front()
+                .unwrap_or((fault.unwrap_or(0), req.member_epoch.max(1), 500, None));
+            let mut r = ConsumerGroupHeartbeatResponse::default();
+            r.error_code = fault.unwrap_or(err);
+            r.member_id = Some(req.member_id);
+            r.member_epoch = epoch;
+            r.heartbeat_interval_ms = interval_ms;
+            if r.error_code == 0 {
+                if let Some(partitions) = parts {
+                    let mut assign = consumer_group_heartbeat_response::Assignment::default();
+                    if !partitions.is_empty() {
+                        let mut tp = consumer_group_heartbeat_response::TopicPartitions::default();
+                        tp.topic_id = SIM_TOPIC_T_UUID;
+                        tp.partitions = partitions;
+                        assign.topic_partitions = vec![tp];
+                    }
+                    r.assignment = Some(assign);
+                }
+            }
+            encode(api_key, version, &header, &r)
+        }
         ApiKey::OffsetFetch => {
             let req = OffsetFetchRequest::decode(&mut buf, version).expect("offset fetch");
             let mut r = OffsetFetchResponse::default();
-            r.error_code = fault.unwrap_or(0);
-            if r.error_code == 0 {
-                r.topics = req
-                    .topics
-                    .unwrap_or_default()
+            if version >= 8 {
+                let epoch = req.groups.first().map_or(-1, |g| g.member_epoch);
+                world.journal.offset_fetch_epochs.push((version, epoch));
+                r.groups = req
+                    .groups
                     .iter()
-                    .map(|t| {
-                        let mut topic = offset_fetch_response::OffsetFetchResponseTopic::default();
-                        topic.name = t.name.clone();
-                        topic.partitions = t
-                            .partition_indexes
-                            .iter()
-                            .map(|&p| {
-                                let mut part =
-                                    offset_fetch_response::OffsetFetchResponsePartition::default();
-                                part.partition_index = p;
-                                part.committed_offset =
-                                    world.committed_offsets.get(&p).copied().unwrap_or(-1);
-                                part.error_code = 0;
-                                part
-                            })
-                            .collect();
-                        topic
+                    .map(|g| {
+                        let mut grp = offset_fetch_response::OffsetFetchResponseGroup::default();
+                        grp.group_id = g.group_id.clone();
+                        grp.error_code = fault.unwrap_or(0);
+                        if grp.error_code == 0 {
+                            grp.topics = g
+                                .topics
+                                .clone()
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|t| {
+                                    let mut topic =
+                                        offset_fetch_response::OffsetFetchResponseTopics::default();
+                                    topic.name = t.name.clone();
+                                    topic.partitions = t
+                                        .partition_indexes
+                                        .iter()
+                                        .map(|&p| {
+                                            let mut part = offset_fetch_response::OffsetFetchResponsePartitions::default();
+                                            part.partition_index = p;
+                                            part.committed_offset =
+                                                world.committed_offsets.get(&p).copied().unwrap_or(-1);
+                                            part.error_code = 0;
+                                            part
+                                        })
+                                        .collect();
+                                    topic
+                                })
+                                .collect();
+                        }
+                        grp
                     })
                     .collect();
+            } else {
+                world.journal.offset_fetch_epochs.push((version, -1));
+                r.error_code = fault.unwrap_or(0);
+                if r.error_code == 0 {
+                    r.topics = req
+                        .topics
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|t| {
+                            let mut topic = offset_fetch_response::OffsetFetchResponseTopic::default();
+                            topic.name = t.name.clone();
+                            topic.partitions = t
+                                .partition_indexes
+                                .iter()
+                                .map(|&p| {
+                                    let mut part =
+                                        offset_fetch_response::OffsetFetchResponsePartition::default();
+                                    part.partition_index = p;
+                                    part.committed_offset =
+                                        world.committed_offsets.get(&p).copied().unwrap_or(-1);
+                                    part.error_code = 0;
+                                    part
+                                })
+                                .collect();
+                            topic
+                        })
+                        .collect();
+                }
             }
             encode(api_key, version, &header, &r)
         }
@@ -1139,6 +1267,11 @@ fn metadata_response(world: &World, req: &MetadataRequest, fault: Option<i16>) -
         .collect();
 
     let mut topic = metadata_response::MetadataResponseTopic::default();
+    topic.topic_id = if name.0.as_str() == "t" {
+        SIM_TOPIC_T_UUID
+    } else {
+        uuid::Uuid::nil()
+    };
     topic.name = Some(name);
     topic.error_code = fault.unwrap_or(0);
     topic.partitions = if fault.is_some() {

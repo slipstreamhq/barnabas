@@ -303,8 +303,8 @@ pub struct Consumer<
     /// Whether to keep a fetch permanently in flight. On by default.
     prefetch: bool,
     /// The group this consumer belongs to, if it subscribed rather than
-    /// assigned. See [`Self::subscribe`].
-    group: Option<crate::group::ClassicProtocol<A>>,
+    /// assigned. See [`Self::subscribe`] and [`Self::subscribe_consumer_group`].
+    group: Option<crate::group::ActiveGroup<A>>,
     /// Where to start a partition the group has no committed offset for.
     reset: i64,
     /// Commit positions periodically without being asked.
@@ -317,6 +317,8 @@ pub struct Consumer<
     group_timeouts: Option<(Duration, Duration)>,
     /// Static group instance id (KIP-345), applied when a group is joined.
     group_instance_id: Option<String>,
+    /// Optional rack id reported in KIP-848 `ConsumerGroupHeartbeat` requests.
+    rack_id: Option<String>,
     /// Partitions held but not fetched. Separate from `positions` because a
     /// paused partition is still **assigned**: it keeps its offset, it counts
     /// against the group, and resuming it must not re-resolve where it was.
@@ -389,6 +391,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
             listener: None,
             group_timeouts: None,
             group_instance_id: None,
+            rack_id: None,
             generation: 0,
         }
     }
@@ -551,9 +554,72 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         if let Some(ref instance_id) = self.group_instance_id {
             protocol.set_group_instance_id(Some(instance_id.clone()));
         }
-        self.group = Some(protocol);
+        self.group = Some(crate::group::ActiveGroup::Classic(protocol));
         self.generation += 1;
         Ok(())
+    }
+
+    /// Join `group_id` using the KIP-848 next-generation consumer group
+    /// protocol (`group.protocol=consumer`, `ConsumerGroupHeartbeat`, Kafka 4.0+).
+    ///
+    /// Partition assignment is computed server-side by the broker's group
+    /// coordinator (optionally preferring `server_assignor`, such as `"uniform"`
+    /// or `"range"`, or `None` for the broker default). Rebalance callbacks,
+    /// offset commits, static membership (`group_instance_id`), and EOS
+    /// (`group_metadata()` + `Producer::send_offsets_to_transaction`) all work
+    /// identically above the [`GroupProtocol`](crate::group::GroupProtocol) seam.
+    ///
+    /// # Errors
+    /// If the OS CSPRNG fails while generating the KIP-848 `member_id`.
+    pub async fn subscribe_consumer_group(
+        &mut self,
+        group_id: &str,
+        topics: Vec<String>,
+        server_assignor: Option<String>,
+        reset: i64,
+    ) -> Result<()> {
+        self.discard_outstanding().await;
+        self.sessions.clear();
+        self.positions.clear();
+        self.paused.clear();
+        self.next_metadata_check = None;
+        self.reset = reset;
+        let mut protocol = crate::group_kip848::ConsumerGroupProtocol::new(
+            group_id.to_owned(),
+            topics,
+            server_assignor,
+        )?;
+        if let Some((_session, rebalance)) = self.group_timeouts {
+            protocol
+                .set_rebalance_timeout(i32::try_from(rebalance.as_millis()).unwrap_or(i32::MAX));
+        }
+        if let Some(ref instance_id) = self.group_instance_id {
+            protocol.set_group_instance_id(Some(instance_id.clone()));
+        }
+        if let Some(ref rack_id) = self.rack_id {
+            protocol.set_rack_id(Some(rack_id.clone()));
+        }
+        self.group = Some(crate::group::ActiveGroup::Consumer(protocol));
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Whether the connected cluster advertises KIP-848
+    /// (`ConsumerGroupHeartbeat`, API 68).
+    #[must_use]
+    pub fn supports_kip848(&self) -> bool {
+        self.cluster.supports_kip848()
+    }
+
+    /// Configure the consumer `rack_id` sent in KIP-848 `ConsumerGroupHeartbeat`
+    /// requests (for rack-aware server-side assignment).
+    ///
+    /// Must be set before [`Self::subscribe_consumer_group`].
+    pub fn set_rack_id(&mut self, rack_id: impl Into<String>) {
+        let id = rack_id.into();
+        if !id.is_empty() {
+            self.rack_id = Some(id);
+        }
     }
 
     /// Commit positions on a timer, without the caller asking.
@@ -633,9 +699,10 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
     /// If the coordinator cannot be reached. Not being in a group is not an
     /// error — it simply does nothing.
     pub async fn heartbeat(&mut self) -> Result<bool> {
-        if self.group.is_none() {
+        let Some(group) = self.group.as_mut() else {
             return Ok(false);
-        }
+        };
+        crate::group::GroupProtocol::<T>::force_heartbeat(group);
         let changed = self.advance_group().await?;
         if changed {
             self.discard_outstanding().await;
@@ -701,7 +768,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
         };
         match crate::group::GroupProtocol::commit(group, &mut self.cluster, &offsets).await {
             Ok(()) => Ok(()),
-            Err(e @ Error::Broker { code: 82, .. }) => {
+            Err(e @ Error::Broker { code: 82 | 111, .. }) => {
                 self.revoke_all_fenced();
                 Err(e)
             }
@@ -938,10 +1005,10 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + barnabas_core::gro
                 };
                 match crate::group::GroupProtocol::advance(group, &mut self.cluster).await {
                     Ok(outcome) => outcome,
-                    Err(e @ Error::Broker { code: 82, .. }) => {
-                        // `FENCED_INSTANCE_ID` (82): another static member took
-                        // over our `group.instance.id`. Revoke all locally held
-                        // partitions immediately and surface the fatal error
+                    Err(e @ Error::Broker { code: 82 | 111, .. }) => {
+                        // `FENCED_INSTANCE_ID` (82) / `UNRELEASED_INSTANCE_ID` (111):
+                        // another static member holds our `group.instance.id`. Revoke all
+                        // locally held partitions immediately and surface the fatal error
                         // instead of rejoining in a fencing loop.
                         self.revoke_all_fenced();
                         return Err(e);

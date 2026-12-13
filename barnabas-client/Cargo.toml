@@ -21,6 +21,7 @@ barnabas-core = { path = "../barnabas-core", version = "0.2.0" }
 kafka-protocol = { workspace = true }
 bytes          = { workspace = true }
 thiserror      = { workspace = true }
+uuid           = { workspace = true }
 # SASL/SCRAM. Pure Rust, no C, and small: HMAC and the two SHA-2 sizes Kafka's
 # SCRAM mechanisms name, plus OS CSPRNG nonces, constant-time verify, and
 # secret zeroization.

@@ -131,6 +131,7 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor>
             prefetch: None,
             incremental: None,
             group_instance_id: None,
+            rack_id: None,
             assignments: Vec::new(),
             every_partition: Vec::new(),
             _marker: PhantomData,
@@ -156,6 +157,7 @@ pub struct ConsumerReady<
     prefetch: Option<bool>,
     incremental: Option<bool>,
     group_instance_id: Option<String>,
+    rack_id: Option<String>,
     assignments: Vec<(String, i32, StartOffset)>,
     every_partition: Vec<(String, StartOffset)>,
     _marker: PhantomData<(Box<L>, Box<A>)>,
@@ -280,10 +282,19 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor> Consumer
 
     /// Static group membership identity (`group.instance.id`, KIP-345).
     ///
-    /// Applied when [`Consumer::subscribe`] is called.
+    /// Applied when [`Consumer::subscribe`] or
+    /// [`Consumer::subscribe_consumer_group`] is called.
     #[must_use]
     pub fn group_instance_id(mut self, id: impl Into<String>) -> Self {
         self.group_instance_id = Some(id.into());
+        self
+    }
+
+    /// Rack id (`client.rack`) reported in KIP-848 `ConsumerGroupHeartbeat`
+    /// requests for rack-aware server-side assignment.
+    #[must_use]
+    pub fn rack_id(mut self, rack: impl Into<String>) -> Self {
+        self.rack_id = Some(rack.into());
         self
     }
 
@@ -324,6 +335,9 @@ impl<T: Transport, L: ?Sized + RebalanceListener, A: ?Sized + Assignor> Consumer
         }
         if let Some(instance_id) = self.group_instance_id {
             consumer.set_group_instance_id(instance_id);
+        }
+        if let Some(rack_id) = self.rack_id {
+            consumer.set_rack_id(rack_id);
         }
         for (topic, start) in self.every_partition {
             let count = consumer.partition_count(&topic).await?;

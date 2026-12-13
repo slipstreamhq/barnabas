@@ -41,7 +41,9 @@ pub mod builder;
 pub mod cluster;
 pub mod consumer;
 pub mod group;
+pub mod group_kip848;
 mod join;
+pub mod msk_iam;
 pub mod producer;
 pub mod sasl;
 mod timeout;
@@ -51,6 +53,8 @@ pub use builder::{ConsumerBuilder, ProducerBuilder, StartOffset};
 pub use cluster::Cluster;
 pub use consumer::{Consumer, ConsumerRecords, RebalanceListener, RecordRef, EARLIEST, LATEST};
 pub use group::{ClassicProtocol, GroupMetadata, GroupProtocol, Membership};
+pub use group_kip848::ConsumerGroupProtocol;
+pub use msk_iam::{AwsCredentials, AwsCredentialsProvider, MskIamConfig};
 pub use producer::{Producer, ProducerRecord};
 pub use sasl::{Credentials, OAuthToken, OAuthTokenProvider, SaslMechanism};
 

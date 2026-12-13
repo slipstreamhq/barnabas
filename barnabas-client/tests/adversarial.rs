@@ -3275,3 +3275,331 @@ fn oauthbearer_enforces_tls_handles_rfc7628_error_challenge_and_refreshes_on_ses
         ]
     );
 }
+
+/// KIP-848 next-gen consumer group protocol (`ConsumerGroupHeartbeat` API 68):
+/// - Generates a 22-char base64url UUID v4 `member_id`, sends `rack_id`,
+///   `instance_id`, `server_assignor`, and `subscribed_topic_names` on join.
+/// - Resolves topic UUIDs via `Metadata` v12, passes `member_epoch` on
+///   `OffsetFetch` v9, `OffsetCommit` v9, and EOS `TxnOffsetCommit` v4.
+/// - On simultaneous revoke + add (`[0, 1]` -> `[0, 2]`), fires `on_revoked([1])`
+///   first, immediately ACKs with `owned = [0]`, then adopts `[0, 2]` while
+///   preserving live uncommitted offset on retained partition `0`.
+/// - Clean `unsubscribe()` sends `member_epoch = -1` and `topic_partitions = []`.
+#[test]
+fn kip848_cooperative_reconciliation_eos_and_leave_round_trip() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type EventLog = Rc<RefCell<Vec<(String, Vec<i32>)>>>;
+    struct EventListener {
+        events: EventLog,
+    }
+    impl barnabas_client::RebalanceListener for EventListener {
+        fn on_revoked(&mut self, partitions: &[barnabas_core::group::TopicPartition]) {
+            let mut ps: Vec<i32> = partitions.iter().map(|tp| tp.partition).collect();
+            ps.sort_unstable();
+            self.events.borrow_mut().push(("revoked".to_owned(), ps));
+        }
+        fn on_assigned(&mut self, partitions: &[barnabas_core::group::TopicPartition]) {
+            let mut ps: Vec<i32> = partitions.iter().map(|tp| tp.partition).collect();
+            ps.sort_unstable();
+            self.events.borrow_mut().push(("assigned".to_owned(), ps));
+        }
+    }
+
+    sim::start(Vec::new());
+    let events = Rc::new(RefCell::new(Vec::new()));
+
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::builder(Sim)
+            .bootstrap(bootstrap())
+            .client_id("sim-848")
+            .group_instance_id("static-848")
+            .rack_id("az-1a")
+            .isolation(barnabas_core::IsolationLevel::ReadCommitted)
+            .build()
+            .await
+            .expect("consumer");
+        consumer.set_prefetch(false);
+        consumer.set_rebalance_listener(Box::new(EventListener {
+            events: Rc::clone(&events),
+        }));
+        assert!(consumer.supports_kip848());
+
+        // 1. Initial join -> broker assigns [0, 1] at epoch 1.
+        sim::set_committed_offset(0, 10);
+        sim::push_kip848(0, 1, 500, Some(vec![0, 1]));
+        consumer
+            .subscribe_consumer_group(
+                "g-848",
+                vec!["t".to_owned()],
+                Some("uniform".to_owned()),
+                barnabas_client::EARLIEST,
+            )
+            .await
+            .expect("subscribe_consumer_group");
+        assert!(consumer.heartbeat().await.expect("initial kip848 join"));
+        assert_eq!(consumer.position_of("t", 0), Some(10));
+        assert_eq!(consumer.position_of("t", 1), Some(0));
+
+        // Verify EOS GroupMetadata carries group_instance_id and works with TxnOffsetCommit v4.
+        let meta = consumer.group_metadata().expect("stable group metadata");
+        assert_eq!(meta.group_instance_id(), Some("static-848"));
+        let mut producer = transactional().await;
+        producer.begin_transaction().expect("begin");
+        let mut txn_offsets = std::collections::BTreeMap::new();
+        txn_offsets.insert(barnabas_core::group::TopicPartition::new("t", 0), 15);
+        producer
+            .send_offsets_to_transaction(&txn_offsets, &meta)
+            .await
+            .expect("TxnOffsetCommit v4 under KIP-848");
+        producer.commit_transaction().await.expect("commit txn");
+
+        // Regular OffsetCommit v9 succeeds, and live position on p0 advances to 42.
+        consumer.seek_to("t", 0, 42);
+        consumer.commit().await.expect("OffsetCommit v9");
+
+        // 2. Simultaneous revoke(1) + add(2): broker returns [0, 2] at epoch 2,
+        //    then ACKs our revocation heartbeat with assignment = None.
+        sim::push_kip848(0, 2, 500, Some(vec![0, 2]));
+        sim::push_kip848(0, 2, 500, None);
+        assert!(consumer.heartbeat().await.expect("cooperative reconcile"));
+        assert_eq!(
+            consumer.position_of("t", 0),
+            Some(42),
+            "retained partition must keep live uncommitted offset"
+        );
+        assert_eq!(consumer.position_of("t", 1), None);
+        assert_eq!(consumer.position_of("t", 2), Some(0));
+
+        // 3. Clean leave sends member_epoch = -1.
+        sim::push_kip848(0, -1, 0, None);
+        consumer.unsubscribe().await.expect("unsubscribe");
+    });
+
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            ("assigned".to_owned(), vec![0, 1]),
+            ("revoked".to_owned(), vec![1]),
+            ("assigned".to_owned(), vec![2]),
+        ]
+    );
+
+    let j = journal();
+    assert_eq!(j.kip848_heartbeats.len(), 4);
+    let hb0 = &j.kip848_heartbeats[0];
+    assert_eq!(hb0.member_id.len(), 22);
+    assert_eq!(hb0.member_epoch, 0);
+    assert_eq!(hb0.instance_id.as_deref(), Some("static-848"));
+    assert_eq!(hb0.rack_id.as_deref(), Some("az-1a"));
+    assert_eq!(hb0.server_assignor.as_deref(), Some("uniform"));
+    assert_eq!(hb0.subscribed_topics.as_deref(), Some(&["t".to_owned()][..]));
+    assert_eq!(hb0.owned_partitions.as_deref(), Some(&[][..]));
+
+    // Revocation ACK (heartbeat #2) reported ONLY [0] (1 released, 2 not yet adopted).
+    assert_eq!(j.kip848_heartbeats[2].member_epoch, 2);
+    assert_eq!(
+        j.kip848_heartbeats[2].owned_partitions.as_deref(),
+        Some(&[0][..])
+    );
+
+    // Leave heartbeat (#3) sent member_epoch = -1 and empty topic_partitions.
+    assert_eq!(j.kip848_heartbeats[3].member_epoch, -1);
+    assert_eq!(
+        j.kip848_heartbeats[3].owned_partitions.as_deref(),
+        Some(&[][..])
+    );
+
+    // OffsetFetch v9 carried member_epoch == 1 on join and == 2 after reconcile.
+    assert!(j.offset_fetch_epochs.contains(&(9, 1)));
+    assert!(j.offset_fetch_epochs.contains(&(9, 2)));
+}
+
+/// KIP-848 error paths:
+/// 1. Static `UNRELEASED_INSTANCE_ID` (111) revokes locally once and stays
+///    sticky-fenced without ping-ponging.
+/// 2. Dynamic `FENCED_MEMBER_EPOCH` (110) revokes all owned partitions and
+///    rejoins cleanly at `member_epoch = 0`.
+/// 3. Broker `ApiVersions` omitting `ConsumerGroupHeartbeat` fails cleanly with
+///    `UNSUPPORTED_VERSION` (35) before sending an unsupported RPC.
+#[test]
+fn kip848_fencing_rejoin_and_unsupported_broker_detection() {
+    // Part 1: UNRELEASED_INSTANCE_ID (111) is sticky-fatal.
+    sim::start(Vec::new());
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::builder(Sim)
+            .bootstrap(bootstrap())
+            .client_id("sim-848-static")
+            .group_instance_id("static-dup")
+            .build()
+            .await
+            .expect("consumer");
+        consumer.set_prefetch(false);
+        sim::push_kip848(0, 1, 500, Some(vec![0, 1]));
+        consumer
+            .subscribe_consumer_group("g-848-f", vec!["t".to_owned()], None, barnabas_client::EARLIEST)
+            .await
+            .expect("subscribe");
+        assert!(consumer.heartbeat().await.expect("join"));
+
+        sim::push_kip848(111, 0, 0, None); // UNRELEASED_INSTANCE_ID
+        let err = consumer.heartbeat().await.expect_err("111 must be fatal");
+        assert!(matches!(
+            err,
+            barnabas_client::Error::Broker {
+                code: 111,
+                disposition: barnabas_core::Disposition::Fatal,
+                ..
+            }
+        ));
+        assert_eq!(consumer.position_of("t", 0), None);
+        assert!(consumer.group_metadata().is_none());
+        // Second call must stay sticky-fenced with zero network RPCs.
+        assert!(matches!(
+            consumer.heartbeat().await,
+            Err(barnabas_client::Error::Broker { code: 111, .. })
+        ));
+    });
+    assert_eq!(journal().kip848_heartbeats.len(), 2);
+
+    // Part 2: Dynamic FENCED_MEMBER_EPOCH (110) revokes and rejoins at epoch 0.
+    sim::start(Vec::new());
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::builder(Sim)
+            .bootstrap(bootstrap())
+            .client_id("sim-848-dyn")
+            .build()
+            .await
+            .expect("consumer");
+        consumer.set_prefetch(false);
+        sim::push_kip848(0, 1, 500, Some(vec![0, 1]));
+        consumer
+            .subscribe_consumer_group("g-848-d", vec!["t".to_owned()], None, barnabas_client::EARLIEST)
+            .await
+            .expect("subscribe");
+        assert!(consumer.heartbeat().await.expect("join"));
+
+        // Broker fences dynamic epoch 1 -> consumer revokes and immediately rejoins at epoch 0 -> epoch 2.
+        sim::push_kip848(110, 0, 0, None);
+        sim::push_kip848(0, 2, 500, Some(vec![2]));
+        assert!(consumer.heartbeat().await.expect("rejoin after fenced epoch"));
+        assert_eq!(consumer.position_of("t", 0), None);
+        assert_eq!(consumer.position_of("t", 2), Some(0));
+    });
+    let j2 = journal();
+    assert_eq!(j2.kip848_heartbeats.len(), 3);
+    assert_eq!(
+        j2.kip848_heartbeats[2].member_epoch, 0,
+        "rejoin must reset member_epoch to 0"
+    );
+    assert_eq!(
+        j2.kip848_heartbeats[2].subscribed_topics.as_deref(),
+        Some(&["t".to_owned()][..]),
+        "rejoin must re-send subscribed_topic_names"
+    );
+
+    // Part 3: Broker omitting ConsumerGroupHeartbeat in ApiVersions fails cleanly with code 35.
+    sim::start(Vec::new());
+    sim::set_api_versions(vec![
+        (ApiKey::ApiVersions, 0, 3),
+        (ApiKey::Metadata, 0, 12),
+        (ApiKey::FindCoordinator, 0, 4),
+    ]);
+    drive(async {
+        let mut consumer = barnabas_client::Consumer::<Sim>::builder(Sim)
+            .bootstrap(bootstrap())
+            .client_id("sim-848-old")
+            .build()
+            .await
+            .expect("consumer");
+        assert!(!consumer.supports_kip848());
+        consumer
+            .subscribe_consumer_group("g-848-old", vec!["t".to_owned()], None, barnabas_client::EARLIEST)
+            .await
+            .expect("subscribe");
+        let err = consumer
+            .heartbeat()
+            .await
+            .expect_err("broker lacking ConsumerGroupHeartbeat must fail with code 35");
+        assert!(matches!(
+            err,
+            barnabas_client::Error::Broker {
+                op: "ConsumerGroupHeartbeat",
+                code: 35,
+                disposition: barnabas_core::Disposition::Fatal,
+            }
+        ));
+    });
+    assert!(journal().kip848_heartbeats.is_empty());
+}
+
+/// AWS MSK IAM (`AWS_MSK_IAM_OAUTHBEARER`) end-to-end wire test:
+/// refused on cleartext `Sim`, authenticates over `EncryptedSim` with valid
+/// RFC 7628 base64url SigV4 token, and rotates STS credentials on KIP-368 expiry.
+#[test]
+fn aws_msk_iam_enforces_tls_and_rotates_sts_credentials_on_session_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Cleartext transport refuses AWS MSK IAM (uses OAUTHBEARER).
+    sim::start(Vec::new());
+    drive(async {
+        let creds = barnabas_client::Credentials::aws_msk_iam(
+            barnabas_client::MskIamConfig::new("us-east-1"),
+            barnabas_client::AwsCredentials::new("AKIA1", "SECRET1"),
+        );
+        let err = barnabas_client::Cluster::connect_with_credentials(
+            Sim,
+            &bootstrap(),
+            "sim-msk-clear",
+            Some(creds),
+        )
+        .await
+        .err()
+        .expect("MSK IAM over cleartext must be refused");
+        assert!(matches!(err, barnabas_client::Error::Sasl(_)));
+    });
+
+    // EncryptedSim authenticates and rotates dynamic STS credentials on expiry.
+    sim::start(Vec::new());
+    sim::set_sasl_session_lifetime_ms(20);
+    let gen = Arc::new(AtomicUsize::new(0));
+    let gen_cb = Arc::clone(&gen);
+    let creds_provider: barnabas_client::AwsCredentialsProvider = Arc::new(move || {
+        let n = gen_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(
+            barnabas_client::AwsCredentials::new(format!("AKIAKEY{n}"), format!("SECRETKEY{n}"))
+                .with_session_token(format!("STSTOKEN{n}")),
+        )
+    });
+    drive(async {
+        let creds = barnabas_client::Credentials::aws_msk_iam_provider(
+            barnabas_client::MskIamConfig::new("eu-west-1"),
+            creds_provider,
+        );
+        let mut cluster = barnabas_client::Cluster::connect_with_credentials(
+            sim::EncryptedSim,
+            &bootstrap(),
+            "sim-msk-tls",
+            Some(creds),
+        )
+        .await
+        .expect("MSK IAM over TLS must succeed");
+        assert_eq!(gen.load(Ordering::SeqCst), 1);
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        cluster.refresh_metadata("t").await.expect("refresh after expiry");
+        assert_eq!(gen.load(Ordering::SeqCst), 2);
+    });
+    let j = journal();
+    assert_eq!(j.oauth_auth_bytes.len(), 2);
+    assert_ne!(
+        j.oauth_auth_bytes[0], j.oauth_auth_bytes[1],
+        "rotated STS credentials must produce distinct MSK IAM bearer tokens"
+    );
+    for msg in &j.oauth_auth_bytes {
+        assert!(msg.starts_with(b"n,,\x01auth=Bearer "));
+        assert!(msg.ends_with(b"\x01\x01"));
+    }
+}

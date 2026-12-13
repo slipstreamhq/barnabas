@@ -346,6 +346,12 @@ impl<T: Transport> Broker<T> {
         }
     }
 
+    /// True if `ApiVersions` advertised `api_key`, or if the broker returned an
+    /// empty version table (as in minimal wire simulators).
+    pub(crate) fn supports(&self, api_key: ApiKey) -> bool {
+        self.versions.is_empty() || self.versions.contains_key(&(api_key as i16))
+    }
+
     /// Write a request and **do not wait for it**.
     ///
     /// The half of `call` that makes a request outstanding. Kafka answers a
@@ -1157,6 +1163,44 @@ impl<T: Transport> Cluster<T> {
         &self.metadata
     }
 
+    /// Whether connected brokers advertise support for `api_key`.
+    ///
+    /// Returns `false` if no connection advertises `api_key` (or if all
+    /// connected brokers returned non-empty `ApiVersions` omitting it).
+    #[must_use]
+    pub(crate) fn supports_api(&self, api_key: ApiKey) -> bool {
+        let mut saw_any = false;
+        for broker in self.conns.values().chain(self.coordinator_conns.values()) {
+            saw_any = true;
+            if broker.supports(api_key) {
+                return true;
+            }
+        }
+        !saw_any
+    }
+
+    /// Whether this cluster advertises KIP-848 (`ConsumerGroupHeartbeat`, API 68).
+    #[must_use]
+    pub fn supports_kip848(&self) -> bool {
+        self.supports_api(ApiKey::ConsumerGroupHeartbeat)
+    }
+
+    /// Check whether the coordinator connection at `addr` advertises `api_key`
+    /// (connecting to `addr` first if not yet in the coordinator pool).
+    pub(crate) async fn coordinator_supports_api(
+        &mut self,
+        addr: &str,
+        api_key: ApiKey,
+    ) -> Result<bool> {
+        if let Some(broker) = self.coordinator_conns.get(addr) {
+            return Ok(broker.supports(api_key));
+        }
+        let (key, broker) = self.take_coordinator_broker_entry(addr).await?;
+        let ok = broker.supports(api_key);
+        self.coordinator_conns.insert(key, broker);
+        Ok(ok)
+    }
+
     /// A connection to *some* broker: an existing one if there is one, else the
     /// first bootstrap address that answers.
     ///
@@ -1245,6 +1289,54 @@ impl<T: Transport> Cluster<T> {
             });
         }
         Ok(count)
+    }
+
+    /// Refresh topic UUID <-> name metadata over the dedicated coordinator
+    /// connection pool (used by KIP-848 `ConsumerGroupHeartbeat` so topic UUID
+    /// lookups never collide with prefetched fetches).
+    pub(crate) async fn refresh_topic_ids_via_coordinator(
+        &mut self,
+        topics: &[String],
+        topic_ids: &[uuid::Uuid],
+    ) -> Result<()> {
+        if topics.is_empty() && topic_ids.is_empty() {
+            return Ok(());
+        }
+        let allow_auto = self.allow_auto_topic_creation;
+        let (_, resp): (i16, MetadataResponse) = self
+            .call_any_coordinator_negotiated(ApiKey::Metadata, 12, |version| {
+                let mut req_topics = Vec::with_capacity(topics.len() + topic_ids.len());
+                for name in topics {
+                    let mut entry = MetadataRequestTopic::default();
+                    entry.name = Some(TopicName(StrBytes::from_string(name.clone())));
+                    req_topics.push(entry);
+                }
+                if version >= 12 {
+                    for &id in topic_ids {
+                        if !id.is_nil() {
+                            let mut entry = MetadataRequestTopic::default();
+                            entry.topic_id = id;
+                            entry.name = None;
+                            req_topics.push(entry);
+                        }
+                    }
+                }
+                let mut req = MetadataRequest::default();
+                req.topics = Some(req_topics);
+                req.allow_auto_topic_creation = if version >= 4 { allow_auto } else { true };
+                req
+            })
+            .await?;
+        self.metadata.update(&resp);
+        let now = Instant::now();
+        for t in &resp.topics {
+            if t.error_code == 0 {
+                if let Some(name) = t.name.as_ref() {
+                    self.refreshed_at.insert(name.0.to_string(), now);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply_topic_metadata(&mut self, topic: &str, resp: &MetadataResponse) -> Result<()> {

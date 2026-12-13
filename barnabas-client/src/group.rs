@@ -167,6 +167,10 @@ pub trait GroupProtocol<T: Transport> {
     /// agreed on has changed.
     fn request_rejoin(&mut self);
 
+    /// Clear any heartbeat pacing interval so the next [`Self::advance`] issues
+    /// a live heartbeat immediately (used by explicit [`crate::Consumer::heartbeat`]).
+    fn force_heartbeat(&mut self) {}
+
     /// What proves this member is current, for a transactional producer.
     ///
     /// `None` until the member is stable: an unjoined member has no token to
@@ -1047,6 +1051,79 @@ impl<A: ?Sized + Assignor> ClassicProtocol<A> {
             return Ok(out);
         }
         unreachable!("the loop returns on its last attempt")
+    }
+}
+
+/// Active group protocol owned by [`crate::Consumer`]: either classic
+/// (`JoinGroup`/`SyncGroup`/`Heartbeat`) or KIP-848 (`ConsumerGroupHeartbeat`).
+pub(crate) enum ActiveGroup<A: ?Sized + Assignor = dyn Assignor> {
+    Classic(ClassicProtocol<A>),
+    Consumer(crate::group_kip848::ConsumerGroupProtocol),
+}
+
+impl<T: Transport, A: ?Sized + Assignor> GroupProtocol<T> for ActiveGroup<A> {
+    async fn advance(&mut self, cluster: &mut Cluster<T>) -> Result<Membership> {
+        match self {
+            Self::Classic(p) => p.advance(cluster).await,
+            Self::Consumer(p) => p.advance(cluster).await,
+        }
+    }
+
+    async fn leave(&mut self, cluster: &mut Cluster<T>) -> Result<()> {
+        match self {
+            Self::Classic(p) => p.leave(cluster).await,
+            Self::Consumer(p) => p.leave(cluster).await,
+        }
+    }
+
+    async fn commit(
+        &mut self,
+        cluster: &mut Cluster<T>,
+        offsets: &BTreeMap<TopicPartition, i64>,
+    ) -> Result<()> {
+        match self {
+            Self::Classic(p) => p.commit(cluster, offsets).await,
+            Self::Consumer(p) => p.commit(cluster, offsets).await,
+        }
+    }
+
+    fn topics(&self) -> Vec<String> {
+        match self {
+            Self::Classic(p) => GroupProtocol::<T>::topics(p),
+            Self::Consumer(p) => GroupProtocol::<T>::topics(p),
+        }
+    }
+
+    fn request_rejoin(&mut self) {
+        match self {
+            Self::Classic(p) => GroupProtocol::<T>::request_rejoin(p),
+            Self::Consumer(p) => GroupProtocol::<T>::request_rejoin(p),
+        }
+    }
+
+    fn force_heartbeat(&mut self) {
+        match self {
+            Self::Classic(p) => GroupProtocol::<T>::force_heartbeat(p),
+            Self::Consumer(p) => GroupProtocol::<T>::force_heartbeat(p),
+        }
+    }
+
+    fn group_metadata(&self) -> Option<GroupMetadata> {
+        match self {
+            Self::Classic(p) => GroupProtocol::<T>::group_metadata(p),
+            Self::Consumer(p) => GroupProtocol::<T>::group_metadata(p),
+        }
+    }
+
+    async fn committed(
+        &mut self,
+        cluster: &mut Cluster<T>,
+        partitions: &[TopicPartition],
+    ) -> Result<BTreeMap<TopicPartition, i64>> {
+        match self {
+            Self::Classic(p) => p.committed(cluster, partitions).await,
+            Self::Consumer(p) => p.committed(cluster, partitions).await,
+        }
     }
 }
 

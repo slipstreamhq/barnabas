@@ -35,6 +35,7 @@ pub mod conn;
 pub mod consumer;
 pub mod frame;
 pub mod group;
+pub mod kip848;
 pub mod member;
 pub mod metadata;
 pub mod partitioner;
@@ -47,6 +48,7 @@ pub use group::{
     Assignment, Assignor, CooperativeStickyAssignor, RangeAssignor, RoundRobinAssignor,
     StickyAssignor, Subscription, TopicPartition,
 };
+pub use kip848::{Kip848HeartbeatFields, Kip848Member, Kip848Outcome, Kip848State};
 pub use member::{GroupMember, MemberState, RebalanceProtocol, Step};
 pub use metadata::{BrokerAddr, Metadata};
 pub use partitioner::Partitioner;
@@ -140,12 +142,25 @@ impl ErrorCode {
     pub const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: Self = Self(53);
     pub const FENCED_LEADER_EPOCH: Self = Self(74);
     pub const UNKNOWN_LEADER_EPOCH: Self = Self(75);
+    pub const GROUP_MAX_SIZE_REACHED: Self = Self(81);
     /// A transactional offset commit (`TxnOffsetCommit`) is still awaiting
     /// marker completion on `__consumer_offsets` (KIP-447 `OffsetFetch` with
     /// `require_stable = true`). Retrying waits until the committed offset is
     /// stable rather than returning a stale pre-transaction offset.
     pub const UNSTABLE_OFFSET_COMMIT: Self = Self(88);
     pub const PRODUCER_FENCED: Self = Self(90);
+    /// Topic UUID referenced in a request is unknown to this broker (e.g.
+    /// metadata propagation lag or recreated topic). Refresh metadata.
+    pub const UNKNOWN_TOPIC_ID: Self = Self(100);
+    /// KIP-848 member epoch was fenced by the coordinator.
+    pub const FENCED_MEMBER_EPOCH: Self = Self(110);
+    /// KIP-848 static instance id is currently owned by another active member.
+    pub const UNRELEASED_INSTANCE_ID: Self = Self(111);
+    /// Requested server-side assignor is not supported by the coordinator.
+    pub const UNSUPPORTED_ASSIGNOR: Self = Self(112);
+    /// Offset commit carried a stale KIP-848 member epoch while the member is
+    /// still active at a newer epoch.
+    pub const STALE_MEMBER_EPOCH: Self = Self(113);
 
     #[must_use]
     pub fn is_ok(self) -> bool {
@@ -199,6 +214,7 @@ impl ErrorCode {
             Self::LEADER_NOT_AVAILABLE
             | Self::NOT_LEADER_OR_FOLLOWER
             | Self::UNKNOWN_TOPIC_OR_PARTITION
+            | Self::UNKNOWN_TOPIC_ID
             | Self::FENCED_LEADER_EPOCH
             | Self::UNKNOWN_LEADER_EPOCH => Disposition::RefreshMetadata,
             Self::COORDINATOR_LOAD_IN_PROGRESS | Self::COORDINATOR_NOT_AVAILABLE => {

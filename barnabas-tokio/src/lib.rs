@@ -38,7 +38,8 @@ pub use barnabas_client::{
 /// socket's — so the bindings re-export it too. Without this a caller had to
 /// depend on `barnabas-client` directly just to name a password.
 pub use barnabas_client::{
-    Credentials, OAuthToken, OAuthTokenProvider, SaslMechanism, StartOffset,
+    AwsCredentials, AwsCredentialsProvider, ConsumerGroupProtocol, Credentials, MskIamConfig,
+    OAuthToken, OAuthTokenProvider, SaslMechanism, StartOffset,
 };
 pub use barnabas_core::{Disposition, ErrorCode, IsolationLevel, Partitioner};
 

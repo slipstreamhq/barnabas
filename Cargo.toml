@@ -19,3 +19,4 @@ publish = true
 kafka-protocol = "0.17"
 bytes = "1"
 thiserror = "2"
+uuid = { version = "1", default-features = false }

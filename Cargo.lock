@@ -97,6 +97,7 @@ dependencies = [
  "sha2",
  "subtle",
  "thiserror 2.0.20",
+ "uuid",
  "zeroize",
 ]
 
@@ -111,6 +112,7 @@ dependencies = [
  "lz4",
  "snap",
  "thiserror 2.0.20",
+ "uuid",
  "zstd",
 ]
 

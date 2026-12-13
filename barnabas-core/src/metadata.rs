@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 
 use kafka_protocol::messages::MetadataResponse;
+use uuid::Uuid;
 
 /// How to reach a broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +73,12 @@ pub struct Metadata {
     /// broker answers `NOT_CONTROLLER`. It moves on election, so it is stored
     /// as an id and resolved through `brokers` at the moment of use.
     controller: Option<i32>,
+    /// Topic name -> UUID from `MetadataResponse` v10+ (needed for KIP-848
+    /// `ConsumerGroupHeartbeat` owned-partition reporting).
+    topic_ids: HashMap<String, Uuid>,
+    /// Topic UUID -> name reverse index (needed to resolve KIP-848
+    /// `ConsumerGroupHeartbeatResponse.assignment.topic_partitions`).
+    topic_names: HashMap<Uuid, String>,
 }
 
 impl Metadata {
@@ -109,6 +116,15 @@ impl Metadata {
                 continue;
             };
             let topic_str = name.0.as_str();
+            if !topic.topic_id.is_nil() {
+                if let Some(old_id) = self.topic_ids.insert(topic_str.to_owned(), topic.topic_id) {
+                    if old_id != topic.topic_id {
+                        self.topic_names.remove(&old_id);
+                    }
+                }
+                self.topic_names
+                    .insert(topic.topic_id, topic_str.to_owned());
+            }
             let count = i32::try_from(topic.partitions.len()).unwrap_or(i32::MAX);
             if let Some(entry) = self.partition_counts.get_mut(topic_str) {
                 *entry = count;
@@ -194,13 +210,28 @@ impl Metadata {
         self.partition_counts.get(topic).copied().unwrap_or(0)
     }
 
-    /// Forget a topic entirely — its count and every leader.
+    /// Forget a topic entirely — its count, leaders, and topic UUID mapping.
     ///
     /// For a topic that was deleted. Deletion is the only way a partition
     /// count goes down, and it goes down by going away.
     pub fn forget_topic(&mut self, topic: &str) {
         self.partition_counts.remove(topic);
         self.leaders.remove(topic);
+        if let Some(id) = self.topic_ids.remove(topic) {
+            self.topic_names.remove(&id);
+        }
+    }
+
+    /// The Kafka topic UUID for `topic`, if reported by a `Metadata` v10+ response.
+    #[must_use]
+    pub fn topic_id(&self, topic: &str) -> Option<Uuid> {
+        self.topic_ids.get(topic).copied()
+    }
+
+    /// Resolve a Kafka topic UUID back to its topic name, if known in metadata.
+    #[must_use]
+    pub fn topic_name(&self, id: Uuid) -> Option<&str> {
+        self.topic_names.get(&id).map(String::as_str)
     }
 
     /// Every broker the client has heard of, for connection cleanup.
@@ -406,5 +437,37 @@ mod tests {
         assert_eq!(md.leader_addr_str("t", 0), Some("[::1]:9092"));
         assert_eq!(md.controller_addr_str(), Some("[::1]:9092"));
         assert_eq!(md.broker_addr_str(1), Some("[::1]:9092"));
+    }
+
+    #[test]
+    fn topic_uuid_mapping_updates_replaces_and_forgets_cleanly() {
+        let mut md = Metadata::new();
+        let id1 = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let id2 = Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111);
+
+        let mut t = topic("events", 0, vec![partition(0, 1, 0)]);
+        t.topic_id = id1;
+        md.update(&response(vec![broker(1, "kafka-1", 9092)], vec![t]));
+        assert_eq!(md.topic_id("events"), Some(id1));
+        assert_eq!(md.topic_name(id1), Some("events"));
+
+        // Topic recreated with new UUID replaces stale reverse index.
+        let mut t2 = topic("events", 0, vec![partition(0, 1, 0)]);
+        t2.topic_id = id2;
+        md.update(&response(vec![broker(1, "kafka-1", 9092)], vec![t2]));
+        assert_eq!(md.topic_id("events"), Some(id2));
+        assert_eq!(md.topic_name(id1), None);
+        assert_eq!(md.topic_name(id2), Some("events"));
+
+        // Nil UUID (older brokers) does not overwrite a known UUID or pollute reverse map.
+        let mut t_nil = topic("legacy", 0, vec![partition(0, 1, 0)]);
+        t_nil.topic_id = Uuid::nil();
+        md.update(&response(vec![broker(1, "kafka-1", 9092)], vec![t_nil]));
+        assert_eq!(md.topic_id("legacy"), None);
+        assert_eq!(md.topic_name(Uuid::nil()), None);
+
+        md.forget_topic("events");
+        assert_eq!(md.topic_id("events"), None);
+        assert_eq!(md.topic_name(id2), None);
     }
 }
