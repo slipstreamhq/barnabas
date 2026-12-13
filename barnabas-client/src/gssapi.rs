@@ -67,9 +67,10 @@ const WRAP_FLAG_SENT_BY_ACCEPTOR: u8 = 0x01;
 const WRAP_FLAG_SEALED: u8 = 0x02;
 const WRAP_FLAG_ACCEPTOR_SUBKEY: u8 = 0x04;
 
-/// RFC 4121 key usage numbers for per-message Wrap integrity tokens.
-const KU_ACCEPTOR_SIGN: u32 = 23;
-const KU_INITIATOR_SIGN: u32 = 25;
+/// RFC 4121 §2 key usage numbers for Wrap tokens (`05 04`, both sealed and
+/// integrity-only use `KG_USAGE_*_SEAL`; `23`/`25` are for MIC `04 04` only).
+const KU_ACCEPTOR_WRAP: u32 = 22;
+const KU_INITIATOR_WRAP: u32 = 24;
 
 /// Preferred Kerberos encryption types requested from the KDC.
 const PREFERRED_ETYPES: &[i32] = &[18, 17, 20, 19, 23];
@@ -495,9 +496,9 @@ pub(crate) fn rfc4121_wrap_integrity(
         flags |= WRAP_FLAG_ACCEPTOR_SUBKEY;
     }
     let usage = if is_acceptor {
-        KU_ACCEPTOR_SIGN
+        KU_ACCEPTOR_WRAP
     } else {
-        KU_INITIATOR_SIGN
+        KU_INITIATOR_WRAP
     };
 
     let mut header_zero = [0u8; 16];
@@ -560,9 +561,9 @@ pub(crate) fn rfc4121_unwrap(
     let unrotated = rotate_left(body, rrc);
 
     let usage = if sender_is_acceptor {
-        KU_ACCEPTOR_SIGN
+        KU_ACCEPTOR_WRAP
     } else {
-        KU_INITIATOR_SIGN
+        KU_INITIATOR_WRAP
     };
     let default_mac_len = key.checksum(usage, &[]).len();
     let mac_len = if ec == 0 { default_mac_len } else { ec };
