@@ -37,4 +37,4 @@ getrandom      = "0.3"
 subtle         = "2"
 zeroize        = "1"
 cloud-auth-sigv4 = { git = "https://github.com/slipstreamhq/cloud-auth", branch = "main" }
-krb5-gss       = { git = "https://github.com/slipstreamhq/krb5-gss", branch = "main", optional = true }
+krb5-gss       = { package = "kerberos-gss", git = "https://github.com/slipstreamhq/krb5-gss", branch = "main", optional = true }

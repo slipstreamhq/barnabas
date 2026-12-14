@@ -106,7 +106,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hmac",
  "kafka-protocol",
- "krb5-gss",
+ "kerberos-gss",
  "sha2",
  "subtle",
  "thiserror 2.0.20",
@@ -1070,9 +1070,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "krb5-gss"
+name = "kerberos-gss"
 version = "0.1.0"
-source = "git+https://github.com/slipstreamhq/krb5-gss?branch=main#3e89ef95d40501a46954b79d418ca83afc77a8c1"
+source = "git+https://github.com/slipstreamhq/krb5-gss?branch=main#e325766f36323cd2c7aef0eab3bf52a4ae68faa2"
 dependencies = [
  "getrandom 0.3.4",
  "kerbcore",
