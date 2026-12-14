@@ -15,7 +15,7 @@ categories = ["network-programming", "asynchronous"]
 default = []
 # Pure-Rust Kerberos 5 SASL/GSSAPI authentication (RFC 4120 / 4121 / 4752)
 # without C libkrb5 / libgssapi FFI or any async runtime dependency.
-gssapi = ["dep:kerbcore"]
+gssapi = ["dep:krb5-gss"]
 
 [dev-dependencies]
 # The simulator speaks the real wire protocol, so it needs the codec and
@@ -36,4 +36,4 @@ sha2           = "0.10"
 getrandom      = "0.3"
 subtle         = "2"
 zeroize        = "1"
-kerbcore       = { version = "0.3", optional = true }
+krb5-gss       = { git = "https://github.com/slipstreamhq/krb5-gss", branch = "main", optional = true }
