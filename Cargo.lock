@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "barnabas-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "barnabas-client",
  "barnabas-core",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "barnabas-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "barnabas-core",
  "bytes",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "barnabas-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "crc32c",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "barnabas-glommio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "barnabas-client",
  "barnabas-core",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "barnabas-tokio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "barnabas-client",
  "barnabas-core",
@@ -293,7 +293,8 @@ dependencies = [
 [[package]]
 name = "cloud-auth-sigv4"
 version = "0.1.0"
-source = "git+https://github.com/slipstreamhq/cloud-auth?branch=main#77f325b8652f2601c9ece37bde59571871a4f7f6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1431c2adbb9cddafff7fe74251781afcfa55cb23ddc848afb8a549f995a41df1"
 dependencies = [
  "hmac",
  "sha2",
@@ -1072,7 +1073,8 @@ dependencies = [
 [[package]]
 name = "kerberos-gss"
 version = "0.1.0"
-source = "git+https://github.com/slipstreamhq/krb5-gss?branch=main#e325766f36323cd2c7aef0eab3bf52a4ae68faa2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e072fcf909088e7a20b947b73f41f7eb1c4d75bfb60e3d2656b4d81282f2c87"
 dependencies = [
  "getrandom 0.3.4",
  "kerbcore",

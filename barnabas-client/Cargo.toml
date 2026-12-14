@@ -23,7 +23,7 @@ gssapi = ["dep:krb5-gss"]
 futures-lite = "2"
 
 [dependencies]
-barnabas-core = { path = "../barnabas-core", version = "0.2.0" }
+barnabas-core = { path = "../barnabas-core", version = "0.3.0" }
 kafka-protocol = { workspace = true }
 bytes          = { workspace = true }
 thiserror      = { workspace = true }
@@ -36,5 +36,5 @@ sha2           = "0.10"
 getrandom      = "0.3"
 subtle         = "2"
 zeroize        = "1"
-cloud-auth-sigv4 = { git = "https://github.com/slipstreamhq/cloud-auth", branch = "main" }
-krb5-gss       = { package = "kerberos-gss", git = "https://github.com/slipstreamhq/krb5-gss", branch = "main", optional = true }
+cloud-auth-sigv4 = "0.1.0"
+krb5-gss       = { package = "kerberos-gss", version = "0.1.0", optional = true }

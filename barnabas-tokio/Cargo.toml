@@ -17,8 +17,8 @@ tls = ["dep:tokio-rustls", "dep:rustls", "dep:webpki-roots"]
 gssapi = ["barnabas-client/gssapi"]
 
 [dependencies]
-barnabas-core = { path = "../barnabas-core", version = "0.2.0" }
-barnabas-client = { path = "../barnabas-client", version = "0.2.0" }
+barnabas-core = { path = "../barnabas-core", version = "0.3.0" }
+barnabas-client = { path = "../barnabas-client", version = "0.3.0" }
 bytes          = { workspace = true }
 socket2        = "0.6"
 tokio          = { version = "1", features = ["net", "io-util", "time", "rt"] }

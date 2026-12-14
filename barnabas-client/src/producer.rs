@@ -758,7 +758,7 @@ impl<T: Transport> Producer<T> {
     ///
     /// - `AddOffsetsToTxn` goes to the *transaction* coordinator and enrolls
     ///   the group's `__consumer_offsets` partition in the transaction, the
-    ///   same way [`Self::enroll_all`] enrolls a data partition. Without it the
+    ///   same way `Self::enroll_all` enrolls a data partition. Without it the
     ///   offsets are written outside the transaction and commit regardless.
     /// - `TxnOffsetCommit` goes to the *group* coordinator, carrying the
     ///   member's fencing token so a member that has already been replaced

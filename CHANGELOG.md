@@ -4,7 +4,12 @@ Notable changes per release. The project is 0.x: breaking changes can happen,
 are avoided where they can be, and get a minor bump and a migration note here
 when they cannot. See the README's stability section.
 
-## Unreleased
+## 0.3.0 — 2026-12-14
+
+### Added
+
+- **KIP-848 next-generation consumer group protocol**, **KIP-932 Share Groups / Queues** (APIs 76/78/79), **KIP-714 client telemetry metrics** (APIs 71/72 + OTLP protobuf), **KIP-345 static membership**, and produce record headers.
+- **Enterprise authentication via standalone `slipstreamhq` cores:** `SASL/OAUTHBEARER`, AWS MSK IAM (`cloud-auth-sigv4 = "0.1.0"`), and opt-in pure-Rust Kerberos 5 `SASL/GSSAPI` (`kerberos-gss = "0.1.0"`, zero C FFI).
 
 ### Breaking & Migration
 
