@@ -101,6 +101,7 @@ version = "0.2.0"
 dependencies = [
  "barnabas-core",
  "bytes",
+ "cloud-auth-sigv4",
  "futures-lite",
  "getrandom 0.3.4",
  "hmac",
@@ -287,6 +288,16 @@ dependencies = [
  "glob",
  "libc",
  "libloading",
+]
+
+[[package]]
+name = "cloud-auth-sigv4"
+version = "0.1.0"
+source = "git+https://github.com/slipstreamhq/cloud-auth?branch=main#77f325b8652f2601c9ece37bde59571871a4f7f6"
+dependencies = [
+ "hmac",
+ "sha2",
+ "zeroize",
 ]
 
 [[package]]

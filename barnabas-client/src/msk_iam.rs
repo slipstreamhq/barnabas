@@ -7,17 +7,13 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use cloud_auth_sigv4::{
+    EMPTY_PAYLOAD_SHA256, SigV4Credentials, SigV4Params, SigV4Request, sign_query,
+    unix_secs_to_amz_date, uri_encode_component,
+};
 use zeroize::Zeroize as _;
 
 use crate::sasl::{OAuthToken, SaslError};
-
-type HmacSha256 = Hmac<Sha256>;
-
-/// SHA-256 hex digest of an empty payload (`b""`).
-const EMPTY_PAYLOAD_SHA256: &str =
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// AWS MSK IAM SigV4 signing service name.
 const MSK_SERVICE: &str = "kafka-cluster";
@@ -200,46 +196,36 @@ impl MskIamConfig {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| SaslError::Malformed("system clock precedes UNIX_EPOCH".to_owned()))?
             .as_secs();
-        let (date_stamp, amz_date) = unix_secs_to_amz_date(unix_secs);
-        let scope = format!("{date_stamp}/{}/{MSK_SERVICE}/aws4_request", self.region);
-        let credential = format!("{}/{scope}", creds.access_key_id);
+        let (_, amz_date) = unix_secs_to_amz_date(unix_secs);
 
-        // Query params in exact SigV4 lexicographical key order.
-        let mut params: Vec<(&str, String)> = Vec::with_capacity(7);
-        params.push(("Action", "kafka-cluster:Connect".to_owned()));
-        params.push(("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_owned()));
-        params.push(("X-Amz-Credential", credential));
-        params.push(("X-Amz-Date", amz_date.clone()));
-        params.push(("X-Amz-Expires", self.expiry_secs.to_string()));
-        if let Some(ref token) = creds.session_token {
-            params.push(("X-Amz-Security-Token", token.clone()));
-        }
-        params.push(("X-Amz-SignedHeaders", "host".to_owned()));
+        let sigv4_creds = SigV4Credentials {
+            access_key_id: &creds.access_key_id,
+            secret_access_key: &creds.secret_access_key,
+            session_token: creds.session_token.as_deref(),
+        };
+        let sigv4_params = SigV4Params {
+            region: &self.region,
+            service: MSK_SERVICE,
+            amz_date: &amz_date,
+            normalize_uri_path: true,
+            include_payload_hash_header: false,
+            omit_session_token_from_signature: false,
+        };
+        let sigv4_req = SigV4Request {
+            method: "GET",
+            path: "/",
+            encode_path: true,
+            query: vec![("Action".to_owned(), "kafka-cluster:Connect".to_owned())],
+            headers: vec![("host".to_owned(), host.clone())],
+            body: b"",
+            payload_hash_override: Some(EMPTY_PAYLOAD_SHA256),
+        };
+        let signed = sign_query(&sigv4_creds, &sigv4_params, &sigv4_req, self.expiry_secs);
 
-        let canonical_query = params
-            .iter()
-            .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        let canonical_request = format!(
-            "GET\n/\n{canonical_query}\nhost:{host}\n\nhost\n{EMPTY_PAYLOAD_SHA256}"
-        );
-        let canonical_hash = hex_lower(&Sha256::digest(canonical_request.as_bytes()));
-        let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_hash}");
-
-        let signature = compute_sigv4_signature(
-            &creds.secret_access_key,
-            &date_stamp,
-            &self.region,
-            MSK_SERVICE,
-            &string_to_sign,
-        );
-
-        let mut url = format!("https://{host}/?{canonical_query}&X-Amz-Signature={signature}");
+        let mut url = format!("https://{host}/?{}", signed.signed_query);
         if !self.user_agent.is_empty() {
             url.push_str("&User-Agent=");
-            url.push_str(&percent_encode(&self.user_agent));
+            url.push_str(&uri_encode_component(&self.user_agent));
         }
         Ok(url)
     }
@@ -288,64 +274,6 @@ fn validate_credential_field(name: &str, val: &str) -> Result<(), SaslError> {
     Ok(())
 }
 
-fn compute_sigv4_signature(
-    secret_access_key: &str,
-    date_stamp: &str,
-    region: &str,
-    service: &str,
-    string_to_sign: &str,
-) -> String {
-    let mut secret_key = Vec::with_capacity(4 + secret_access_key.len());
-    secret_key.extend_from_slice(b"AWS4");
-    secret_key.extend_from_slice(secret_access_key.as_bytes());
-
-    let mut k_date = hmac_sha256(&secret_key, date_stamp.as_bytes());
-    let mut k_region = hmac_sha256(&k_date, region.as_bytes());
-    let mut k_service = hmac_sha256(&k_region, service.as_bytes());
-    let mut k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let sig = hmac_sha256(&k_signing, string_to_sign.as_bytes());
-
-    secret_key.zeroize();
-    k_date.zeroize();
-    k_region.zeroize();
-    k_service.zeroize();
-    k_signing.zeroize();
-
-    hex_lower(&sig)
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts any key length");
-    mac.update(data);
-    mac.finalize().into_bytes().into()
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-/// RFC 3986 unreserved percent-encoding required by AWS SigV4.
-fn percent_encode(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
 fn base64url_nopad(data: &[u8]) -> String {
     const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -364,31 +292,6 @@ fn base64url_nopad(data: &[u8]) -> String {
         }
     }
     out
-}
-
-/// Convert UNIX epoch seconds to AWS SigV4 `(YYYYMMDD, YYYYMMDDTHHMMSSZ)`
-/// using Howard Hinnant's exact civil-from-days algorithm.
-fn unix_secs_to_amz_date(unix_secs: u64) -> (String, String) {
-    let days = (unix_secs / 86_400) as i64;
-    let rem = unix_secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-
-    let date_stamp = format!("{year:04}{m:02}{d:02}");
-    let amz_date = format!("{date_stamp}T{hour:02}{minute:02}{second:02}Z");
-    (date_stamp, amz_date)
 }
 
 #[cfg(test)]
