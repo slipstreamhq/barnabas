@@ -10,7 +10,6 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,51 +21,8 @@ pub use rustls::{ClientConfig, RootCertStore};
 
 use crate::Glommio;
 
-fn validate_port(addr: &str, port: &str) -> io::Result<()> {
-    port.parse::<u16>().map(|_| ()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid port in address: {addr:?}"),
-        )
-    })
-}
-
-fn extract_host(addr: &str) -> io::Result<&str> {
-    if let Some(rest) = addr.strip_prefix('[') {
-        let Some((host, tail)) = rest.split_once(']') else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unclosed IPv6 bracket in address: {addr:?}"),
-            ));
-        };
-        if let Some(port) = tail.strip_prefix(':') {
-            validate_port(addr, port)?;
-        } else if !tail.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unexpected trailing characters after ']' in address: {addr:?}"),
-            ));
-        }
-        if host.parse::<Ipv6Addr>().is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid IPv6 address inside brackets: {addr:?}"),
-            ));
-        }
-        return Ok(host);
-    }
-    if addr.parse::<IpAddr>().is_ok() {
-        return Ok(addr);
-    }
-    if let Some((host, port)) = addr.rsplit_once(':') {
-        validate_port(addr, port)?;
-        return Ok(host);
-    }
-    Ok(addr)
-}
-
 fn server_name_for(addr: &str) -> io::Result<ServerName<'static>> {
-    let host = extract_host(addr)?.to_owned();
+    let host = barnabas_client::extract_tls_host(addr)?.to_owned();
     ServerName::try_from(host)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
 }
@@ -189,11 +145,13 @@ pub type TlsConsumer = barnabas_client::Consumer<GlommioTls>;
 pub type TlsProducer = barnabas_client::Producer<GlommioTls>;
 /// An admin client over TLS.
 pub type TlsAdmin = barnabas_client::Admin<GlommioTls>;
+/// A KIP-932 Share Group competing-consumer queue client over TLS (`!Send`).
+pub type TlsShareConsumer = barnabas_client::ShareConsumer<GlommioTls>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use barnabas_client::Transport as _;
     use futures_rustls::TlsAcceptor;

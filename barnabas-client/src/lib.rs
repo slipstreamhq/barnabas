@@ -68,6 +68,56 @@ pub use telemetry::{TelemetryPushOutcome, TelemetryReporter};
 
 use barnabas_core::{Disposition, ErrorCode};
 
+fn validate_tls_port(addr: &str, port: &str) -> io::Result<()> {
+    port.parse::<u16>().map(|_| ()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid port in address: {addr:?}"),
+        )
+    })
+}
+
+/// Extracts the validated hostname or IP literal for TLS SNI / certificate
+/// verification from a Kafka broker `host:port`, `[ipv6]:port`, or bare host
+/// address string.
+///
+/// Rejects malformed bracketed IPv6 literals, unexpected trailing characters,
+/// and non-`u16` ports so callers never silently strip or misverify a broker
+/// identity.
+pub fn extract_tls_host(addr: &str) -> io::Result<&str> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unclosed IPv6 bracket in address: {addr:?}"),
+            ));
+        };
+        if let Some(port) = tail.strip_prefix(':') {
+            validate_tls_port(addr, port)?;
+        } else if !tail.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unexpected trailing characters after ']' in address: {addr:?}"),
+            ));
+        }
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid IPv6 address inside brackets: {addr:?}"),
+            ));
+        }
+        return Ok(host);
+    }
+    if addr.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(addr);
+    }
+    if let Some((host, port)) = addr.rsplit_once(':') {
+        validate_tls_port(addr, port)?;
+        return Ok(host);
+    }
+    Ok(addr)
+}
+
 /// What a runtime must provide: a socket and a timer.
 ///
 /// **`connect` takes `&self`** so a transport can carry configuration —
@@ -389,5 +439,21 @@ mod tests {
             // `fut` is dropped here while Pending -> TruncateGuard restores `buf.len()`.
         }
         assert_eq!(&buf[..], b"pre:abcd");
+    }
+
+    #[test]
+    fn extract_tls_host_handles_dns_ipv4_ipv6_and_rejects_malformed() {
+        assert_eq!(extract_tls_host("broker.example.com:9092").unwrap(), "broker.example.com");
+        assert_eq!(extract_tls_host("broker.example.com").unwrap(), "broker.example.com");
+        assert_eq!(extract_tls_host("127.0.0.1:9092").unwrap(), "127.0.0.1");
+        assert_eq!(extract_tls_host("127.0.0.1").unwrap(), "127.0.0.1");
+        assert_eq!(extract_tls_host("[::1]:9092").unwrap(), "::1");
+        assert_eq!(extract_tls_host("[2001:db8::1]:9093").unwrap(), "2001:db8::1");
+        assert_eq!(extract_tls_host("::1").unwrap(), "::1");
+        assert!(extract_tls_host("[::1").is_err());
+        assert!(extract_tls_host("[::1]junk").is_err());
+        assert!(extract_tls_host("[not-an-ip]:9092").is_err());
+        assert!(extract_tls_host("broker:99999").is_err());
+        assert!(extract_tls_host("broker:abc").is_err());
     }
 }

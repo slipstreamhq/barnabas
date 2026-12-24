@@ -20,14 +20,19 @@
 //! `barnabas-client` asked for that or forbade it — the binding decides, which
 //! is the point.
 
+#![forbid(unsafe_code)]
+
 use std::io;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 pub mod tls;
+
+#[cfg(feature = "gssapi")]
+pub use barnabas_client::{GssapiConfig, GssapiCredentialsSource};
 
 pub use barnabas_client::producer::CompressionCodec;
 pub use barnabas_client::{
@@ -49,7 +54,7 @@ const KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The runtime selector. Never instantiated — it exists to name a choice.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Tokio;
 
 impl barnabas_client::Transport for Tokio {
@@ -125,6 +130,9 @@ pub type Producer = barnabas_client::Producer<Tokio>;
 
 /// The admin client on tokio. See [`barnabas_client::admin`].
 pub type Admin = barnabas_client::Admin<Tokio>;
+
+/// A KIP-932 Share Group competing-consumer queue client on tokio (`Send`).
+pub type ShareConsumer = barnabas_client::ShareConsumer<Tokio>;
 
 #[cfg(test)]
 mod tests {

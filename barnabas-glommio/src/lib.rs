@@ -14,6 +14,8 @@
 //! same code. An abstraction that required `Send` would have forbidden this
 //! side outright.
 
+#![forbid(unsafe_code)]
+
 use std::io;
 use std::time::Duration;
 
@@ -22,6 +24,9 @@ use glommio::net::{TcpConnector, TcpKeepalive, TcpStream};
 
 #[cfg(feature = "tls")]
 pub mod tls;
+
+#[cfg(feature = "gssapi")]
+pub use barnabas_client::{GssapiConfig, GssapiCredentialsSource};
 
 pub use barnabas_client::producer::CompressionCodec;
 pub use barnabas_client::{
@@ -69,7 +74,7 @@ fn glommio_to_io(err: glommio::GlommioError<()>) -> io::Error {
 }
 
 /// The runtime selector. Never instantiated — it exists to name a choice.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Glommio;
 
 impl barnabas_client::Transport for Glommio {
@@ -125,6 +130,9 @@ pub type Producer = barnabas_client::Producer<Glommio>;
 
 /// The admin client on glommio. See [`barnabas_client::admin`].
 pub type Admin = barnabas_client::Admin<Glommio>;
+
+/// A KIP-932 Share Group competing-consumer queue client on glommio (`!Send`).
+pub type ShareConsumer = barnabas_client::ShareConsumer<Glommio>;
 
 #[cfg(test)]
 mod tests {

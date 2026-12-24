@@ -11,7 +11,6 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,51 +22,19 @@ use tokio_rustls::TlsConnector;
 
 use crate::Tokio;
 
-fn validate_port(addr: &str, port: &str) -> io::Result<()> {
-    port.parse::<u16>().map(|_| ()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid port in address: {addr:?}"),
-        )
-    })
-}
-
-fn extract_host(addr: &str) -> io::Result<&str> {
-    if let Some(rest) = addr.strip_prefix('[') {
-        let Some((host, tail)) = rest.split_once(']') else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unclosed IPv6 bracket in address: {addr:?}"),
-            ));
-        };
-        if let Some(port) = tail.strip_prefix(':') {
-            validate_port(addr, port)?;
-        } else if !tail.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unexpected trailing characters after ']' in address: {addr:?}"),
-            ));
-        }
-        if host.parse::<Ipv6Addr>().is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid IPv6 address inside brackets: {addr:?}"),
-            ));
-        }
-        return Ok(host);
+fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(feature = "tls-aws-lc-rs")]
+    {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
-    if addr.parse::<IpAddr>().is_ok() {
-        return Ok(addr);
+    #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+    {
+        Arc::new(rustls::crypto::ring::default_provider())
     }
-    if let Some((host, port)) = addr.rsplit_once(':') {
-        validate_port(addr, port)?;
-        return Ok(host);
-    }
-    Ok(addr)
 }
 
 fn server_name_for(addr: &str) -> io::Result<ServerName<'static>> {
-    let host = extract_host(addr)?.to_owned();
+    let host = barnabas_client::extract_tls_host(addr)?.to_owned();
     ServerName::try_from(host)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
 }
@@ -105,12 +72,11 @@ impl TokioTls {
     pub fn with_roots(roots: RootCertStore) -> Self {
         // Name the provider explicitly rather than relying on an installed
         // default — the same trap G4 recorded for the DFS client.
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("ring provides the default protocol versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let config = ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("crypto provider supplies the default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
 
         Self {
             connector: TlsConnector::from(Arc::new(config)),
@@ -213,11 +179,13 @@ pub type TlsConsumer = barnabas_client::Consumer<
 pub type TlsProducer = barnabas_client::Producer<TokioTls>;
 /// An admin client over TLS.
 pub type TlsAdmin = barnabas_client::Admin<TokioTls>;
+/// A KIP-932 Share Group competing-consumer queue client over TLS (`Send`).
+pub type TlsShareConsumer = barnabas_client::ShareConsumer<TokioTls>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use barnabas_client::Transport as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -303,13 +271,12 @@ mod tests {
     fn test_acceptor() -> TlsAcceptor {
         let cert = CertificateDer::from(TEST_SERVER_CERT_DER.to_vec());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_SERVER_KEY_DER.to_vec()));
-        let cfg =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("ring protocol versions")
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .expect("server cert");
+        let cfg = ServerConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("crypto provider protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("server cert");
         TlsAcceptor::from(Arc::new(cfg))
     }
 
@@ -403,12 +370,11 @@ mod tests {
         let custom = TokioTls::with_roots(test_roots());
         assert!(format!("{custom:?}").contains("TokioTls"));
 
-        let cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("versions")
-                .with_root_certificates(test_roots())
-                .with_no_client_auth();
+        let cfg = ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(test_roots())
+            .with_no_client_auth();
         let from_cfg = TokioTls::from_config(Arc::new(cfg));
         assert!(format!("{from_cfg:?}").contains("TokioTls"));
     }
