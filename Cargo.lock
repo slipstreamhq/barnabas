@@ -314,9 +314,8 @@ dependencies = [
 
 [[package]]
 name = "cloud-auth-sigv4"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1431c2adbb9cddafff7fe74251781afcfa55cb23ddc848afb8a549f995a41df1"
+version = "0.2.0"
+source = "git+https://github.com/slipstreamhq/cloud-auth.git?rev=41bb857#41bb857aa760788f3a1e387a81f8b0765f3ac77c"
 dependencies = [
  "hmac",
  "sha2",
